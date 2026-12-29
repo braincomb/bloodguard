@@ -4,6 +4,13 @@
   <img src="assets/bloodguard-logo.svg" alt="bloodguard logo" width="440">
 </p>
 
+> [!WARNING]
+> **Experimental — not production ready.** bloodguard is an experimental
+> rewrite of SSHGuard on top of the Blood programming language, which is
+> itself pre-alpha. Expect bugs, rough edges and breaking changes; use
+> upstream SSHGuard for production deployments and evaluate bloodguard in
+> a test environment first.
+
 A Linux-only rewrite of [SSHGuard](https://sshguard.net) in the
 [Blood](https://github.com/anomalyco/blood) programming language.
 
@@ -375,6 +382,7 @@ event loop sleeps until: next log line | signal | earliest block expiry |
 
 ## License
 
-SSHGuard is licensed under the ISC license; this rewrite inherits no original
-code but reproduces its behavior. See the original project for its license
-terms.
+SSHGuard is licensed under the OpenBSD license (the ISC-style permissive
+license; see the upstream `COPYING` for its terms). bloodguard is an
+independent rewrite: it inherits no original code, but reproduces
+SSHGuard's behavior and log formats.
