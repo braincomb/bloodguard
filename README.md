@@ -107,6 +107,7 @@ Releases are automated. Cutting a release bumps the version, commits
 
 ```sh
 sh scripts/release.sh patch     # or minor / major
+sh scripts/release.sh current   # tag the version already in package.blood (e.g. first release 0.1.0)
 ```
 
 Pushing the `v*` tag triggers `.github/workflows/release.yml`, which builds
