@@ -214,6 +214,10 @@ scoring, blacklist format) but fixes known upstream problems:
   (the original only purges when the next attack is reported), and caps
   the limbo and offender tables (oldest entries evicted first) so a
   flood of distinct addresses cannot exhaust memory.
+* **Atomic pidfile with stale detection**: the pidfile is created with
+  `O_CREAT|O_EXCL` (no check-then-write race between two instances), and a
+  stale pidfile left by a dead instance is reclaimed instead of blocking
+  startup.
 * **Crash-safe blacklist appends**: new blacklist entries are written with
   a single `O_APPEND` write — atomic and O(1) — instead of rewriting the
   whole file in place (which could truncate the blacklist on a crash

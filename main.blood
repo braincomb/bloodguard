@@ -572,6 +572,58 @@ fn write_metrics(stats_dir: str, logs_read: u64, attacks: u64, danger: u64, bloc
     let _ = try { std.sys.write_text(path, body)? } catch { _ => () }
 }
 
+// ----- pidfile -----
+
+/// Create the pidfile exclusively (O_CREAT|O_EXCL). Returns false when a
+/// live instance already owns it; a stale file whose pid no longer exists
+/// is removed and creation retried.
+fn write_pidfile(path: str, pidtext: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if try_create_pidfile(path, pidtext) { return true }
+    let existing = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if pid_alive(existing) { return false }
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    try_create_pidfile(path, pidtext)
+}
+
+fn try_create_pidfile(path: str, pidtext: str) -> bool needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        _ => return false
+    }
+    let ok = try {
+        std.sys.Fs.write_all(fd, pidtext)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        _ => ()
+    }
+    ok
+}
+
+/// True when the pidfile text names a live process. kill(pid, 0) succeeds
+/// for our processes and fails with EPERM for live processes owned by other
+/// users; anything else (ESRCH, malformed content) means stale.
+fn pid_alive(pidtext: str) -> bool needs { std.sys.Process } {
+    let trimmed = pidtext.trim()
+    if trimmed.len() == 0 { return false }
+    if bloodguard.scan.scan_uint_at(trimmed, 0) is .Some((e, pid)) {
+        if e != trimmed.len() || pid == 0 { return false }
+        let alive = try {
+            std.sys.Process.kill(pid, 0)?
+            true
+        } catch {
+            err => err.code == std.os.EPERM
+        }
+        return alive
+    }
+    false
+}
+
 // ----- blacklist append -----
 
 /// Append one blacklist entry with O_APPEND: a single small atomic write —
@@ -739,15 +791,15 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
     // whitelist: localhost first (mirroring sshguard), then configured entries
     let wl = build_whitelist(cfg, debug)
 
-    // pidfile (written privileged, before any drop)
+    // pidfile (written privileged, before any drop): created with O_EXCL so
+    // two instances cannot race past a check-then-write, and a stale file
+    // left by a dead instance is reclaimed instead of blocking startup
     if cfg.pid_file.len() > 0 {
-        let exists = try { std.sys.Fs.exists(cfg.pid_file)? } catch { _ => false }
-        if exists {
+        let pidtext = "${std.sys.Process.pid()}\n"
+        if !write_pidfile(cfg.pid_file, pidtext) {
             log(LOG_ERR, "${cfg.pid_file} already exists; is bloodguard already running?", debug)
             return
         }
-        let pidtext = "${std.sys.Process.pid()}\n"
-        std.sys.write_text(cfg.pid_file, pidtext)?
     }
 
     // attack database configuration
