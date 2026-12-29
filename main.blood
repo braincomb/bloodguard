@@ -615,7 +615,15 @@ pub fn main() fails { std.sys.IoError, regex.Refused } {
 }
 
 fn now_secs() -> i64 needs { std.sys.Clock } {
-    // wall clock: pardon/blacklist timestamps interoperate with the originals
+    // Monotonic seconds: block expiry, detection windows, escalation and
+    // metrics timing are immune to wall-clock jumps (NTP steps), unlike the
+    // original's time(NULL)-based timers.
+    (std.sys.Clock.now() / 1000000000).to_i64()
+}
+
+fn wall_secs() -> i64 needs { std.sys.Clock } {
+    // Wall-clock epoch seconds: used only where the value must interoperate
+    // with sshguard's on-disk blacklist format (time|service|kind|addr).
     std.sys.Clock.wall().ns / 1000000000
 }
 
@@ -1208,8 +1216,9 @@ fn event_loop(
             if delta <= 0 {
                 0
             } else {
-                // cap at an hour so wall-clock jumps cannot oversleep
-                let capped = if delta > 3600 { 3600 } else { delta }
+                // monotonic clock: no wall-clock jumps to compensate for;
+                // cap at a day only to keep the nanosecond math far from overflow
+                let capped = if delta > 86400 { 86400 } else { delta }
                 capped.to_u64() * 1000000000
             }
         } else {
@@ -1299,7 +1308,7 @@ fn handle_attack(
     fwsink: std.sync.Sink<str>,
     debug: bool,
     now: i64,
-) needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, bloodguard.dns.CDns } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, bloodguard.dns.CDns } {
     // resolve hostnames (kind 0 passthroughs)
     let addr = att.addr.clone()
     let kind = att.kind
@@ -1336,7 +1345,7 @@ fn handle_attack(
             if bl.contains_str(evt.addr) {
                 log(LOG_WARNING, "blacklist: ${evt.addr} is already blacklisted", debug)
             } else {
-                blacklist_append(cfg.blacklist_file, now, att.service, evt.kind, evt.addr)
+                blacklist_append(cfg.blacklist_file, wall_secs(), att.service, evt.kind, evt.addr)
                 bl.insert_str_view(evt.addr, evt.kind)
                 log(LOG_DEBUG, "blacklist: added ${evt.addr}", debug)
             }
