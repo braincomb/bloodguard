@@ -1,0 +1,32 @@
+# bloodguard configuration (SSHGuard-compatible syntax).
+# See https://github.com/SSHGuard/sshguard for the original option reference.
+
+# Firewall backend. nft creates its own "bloodguard" table/chain/set and
+# needs no manual setup; iptables needs a pre-created "bloodguard" chain
+# with an INPUT jump; ipset/firewalld manage their sets themselves;
+# any other executable path is used as an external sshg-fw-* script.
+BACKEND=nft
+
+# Danger score that triggers a block.
+THRESHOLD=30
+# Seconds a first-time offender stays blocked (escalates for repeat offenders).
+BLOCK_TIME=120
+# Escalation multiplier per previous offense.
+BLOCK_TIME_MULTIPLIER=2.0
+# Seconds before unconfirmed attackers are forgotten.
+DETECTION_TIME=1800
+
+# Where to read log lines from. On Ubuntu SSH logs go to journald:
+LOGREADER="journalctl -afb -p info -n1 -t sshd -t sshd-session -o cat"
+# ...or tail files instead (uncomment and remove LOGREADER):
+# FILES="/var/log/auth.log"
+
+# Optional: permanently blacklist attackers whose cumulated danger reaches
+# the threshold, persisted to this file (format: threshold:path).
+# BLACKLIST_FILE=30:/var/lib/bloodguard/blacklist.db
+# Optional: addresses/CIDRs/hostnames that are never blocked, one per line.
+# WHITELIST_FILE=/etc/bloodguard.whitelist
+# Optional: pidfile path (also settable with -i).
+# PID_FILE=/run/bloodguard.pid
+# Optional: drop root privileges after startup (also via SSHGUARD_USER env).
+# SSHGUARD_USER=nobody

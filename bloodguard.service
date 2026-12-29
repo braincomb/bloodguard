@@ -1,0 +1,12 @@
+[Unit]
+Description=bloodguard (SSHGuard-compatible brute-force blocker)
+After=network.target
+
+[Service]
+ExecStart=/usr/local/sbin/bloodguard -c /etc/bloodguard.conf -i /run/bloodguard.pid
+Restart=on-failure
+# Optional: drop privileges after spawning the log sources and firewall helper:
+# Environment=SSHGUARD_USER=nobody
+
+[Install]
+WantedBy=multi-user.target
