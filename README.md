@@ -214,6 +214,10 @@ scoring, blacklist format) but fixes known upstream problems:
   (the original only purges when the next attack is reported), and caps
   the limbo and offender tables (oldest entries evicted first) so a
   flood of distinct addresses cannot exhaust memory.
+* **Crash-safe blacklist appends**: new blacklist entries are written with
+  a single `O_APPEND` write — atomic and O(1) — instead of rewriting the
+  whole file in place (which could truncate the blacklist on a crash
+  mid-write and cost O(n) per entry).
 * **Bounded log queue with backpressure**: the log-message queue is capped
   (65,536 messages), so a log flood or a stalled loop applies backpressure
   to the source pumps instead of growing memory without bound.

@@ -574,11 +574,29 @@ fn write_metrics(stats_dir: str, logs_read: u64, attacks: u64, danger: u64, bloc
 
 // ----- blacklist append -----
 
+/// Append one blacklist entry with O_APPEND: a single small atomic write —
+/// crash-safe and O(1), unlike rewriting the whole file in place (which
+/// could truncate the blacklist if the daemon died mid-write and cost O(n)
+/// per new entry). Creates the file when missing, like the original's
+/// fopen("a+").
 fn blacklist_append(path: str, whenlast: i64, service: u64, kind: u64, addr: str) needs { std.sys.Fs } {
     let line = "${whenlast}|${service}|${kind}|${addr}\n"
-    let existing = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
-    let body = "${existing}${line}"
-    let _ = try { std.sys.write_text(path, body)? } catch { _ => () }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    } catch {
+        _ => return
+    }
+    let _ = try {
+        std.sys.Fs.write_all(fd, line)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        _ => ()
+    }
 }
 
 // ----- usage -----
