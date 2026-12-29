@@ -1,5 +1,9 @@
 # bloodguard
 
+<p align="center">
+  <img src="assets/bloodguard-logo.svg" alt="bloodguard logo" width="440">
+</p>
+
 A Linux-only rewrite of [SSHGuard](https://sshguard.net) in the
 [Blood](https://github.com/anomalyco/blood) programming language.
 
@@ -11,15 +15,72 @@ firewalld. Blocks expire exactly at their pardon time (no polling);
 repeat offenders are blocked for progressively longer, and the worst ones can
 be blacklisted permanently.
 
-## Why a rewrite
+## Why bloodguard is better than SSHGuard
 
-This project is a faithful port of SSHGuard 2.x behavior, written to explore
-Blood as a systems language: linear types for process/channel lifecycle,
-structured concurrency for the log-source pumps, and libc FFI for DNS
-resolution and signal-driven shutdown. The parser is validated line-by-line
-against SSHGuard's own 219-case test corpus (`reference/tests.txt` — a local,
-untracked copy of the upstream sources; the test skips when it is absent), and log
-messages, timing semantics, and escalation behavior match the original.
+bloodguard is a faithful behavioral port — the same log messages, the same
+scoring rules, the same `sshg-fw` protocol, validated line-by-line against
+SSHGuard's own 219-case parser corpus (`reference/tests.txt` — a local,
+untracked copy of the upstream sources; the test skips when it is absent) —
+but it fixes long-standing upstream deficiencies and is built on a language
+that rules out whole classes of bugs.
+
+### What the Blood language gives us
+
+* **Memory safety without a garbage collector.** No manual `malloc`/`free`,
+  no buffer overruns, no use-after-free; indexing is bounds-checked. The
+  original's IPv6 token leak (upstream #20) is a bug class that cannot be
+  expressed here. `str` and `Vec` are owned inline buffers — no hidden
+  refcounts, no copy-on-write, no GC pauses.
+* **Linear types for resource lifecycle.** Channels, sinks, child-process
+  handles, tasks and file descriptors are linear values: the compiler
+  forces each to be consumed exactly once, so a forgotten child, a leaked
+  fd or a dropped channel is a compile error rather than a production leak.
+* **Structured concurrency.** Log-source pumps, the firewall writer, the
+  signal watcher and the DNS resolver are scoped tasks whose lifetime is
+  tied to the daemon; joining and shutdown ordering are checked by
+  construction.
+* **Typed effects.** Functions declare the services they need (`needs`) and
+  the failures they can raise (`fails`); effectful calls are wired
+  explicitly (`provide`). The `std.Unsafe` and libc FFI boundaries
+  (`getaddrinfo`, `getpwnam`/`setresuid`) are visible and audited.
+* **One self-contained binary.** No shell wrapper, no separate
+  parser/blocker/backend processes for the builtin backends, no shell
+  scripts to install — the daemon is a single native executable. External
+  `sshg-fw-*` backends still work through the unchanged protocol.
+* **The config file is parsed, not executed.** The original's `sshguard.in`
+  shell-sources `/etc/sshguard.conf` (arbitrary shell as root); bloodguard
+  parses the same syntax in-process.
+
+### What we fixed or improved over SSHGuard
+
+* **Exact-time, event-driven unblocking** (#32): blocks release at the
+  exact pardon second instead of up to `1 + BLOCK_TIME/2` seconds late, and
+  an idle daemon makes zero wakeups (0 CPU ticks / 0 context switches over
+  10 s idle).
+* **Batched blacklist loading** (#18): 5000 blacklist entries load in 28
+  nft invocations — or 2 `iptables-restore` / `ipset restore` calls —
+  instead of one process per entry.
+* **Live reloads without restart** (#17): `SIGHUP` reloads whitelist and
+  blacklist files and pardons removed blacklist entries immediately.
+* **Async DNS resolution**: hostname attackers resolve in a worker task
+  with a TTL cache, so a slow resolver cannot stall parsing, expiry or
+  signals (the original blocks per lookup).
+* **Monotonic timers**: NTP or manual clock steps can no longer shorten or
+  extend active blocks.
+* **Bounded memory**: expiring offender history (`OFFENDER_TTL`),
+  timer-driven limbo purges, table caps, a bounded log queue with
+  backpressure, a bounded DNS queue and a line-length cap.
+* **O(1) attack database lookups**: indexed limbo/offender/hell instead of
+  the original's linear linked-list scans.
+* **Parser fixes**: fractional seconds in syslog timestamps (#5) and dots
+  in process names (#9).
+* **Robustness and security**: fail-closed privilege drop, atomic pidfile
+  with stale detection, atomic `O_APPEND` blacklist writes, validated
+  blacklist addresses, atomic metrics writes, and clean shutdown even under
+  a log flood.
+
+See [Improvements over the original](#improvements-over-the-original) for
+details and measurements.
 
 ## Building
 
@@ -214,6 +275,26 @@ scoring, blacklist format) but fixes known upstream problems:
   (the original only purges when the next attack is reported), and caps
   the limbo and offender tables (oldest entries evicted first) so a
   flood of distinct addresses cannot exhaust memory.
+* **Monotonic clock for in-memory timers**: block expiry, detection
+  windows, escalation and metrics timing run on `std.sys.Clock.now()`
+  instead of wall-clock time, so NTP steps or manual clock changes cannot
+  extend or shorten active blocks. Wall-clock time remains only in the
+  blacklist file's `time|...` field for format interoperability.
+* **Asynchronous DNS resolution with a TTL cache**: attacker hostnames are
+  resolved by a dedicated worker task (10-minute cache, bounded pending
+  queue), so `getaddrinfo` never blocks the event loop — the original
+  blocks its parser/blocker process per lookup, stalling everything behind
+  a slow or blackholed resolver.
+* **O(1) attack database lookups**: `limbo`, `offenders` and `hell` are
+  backed by address-to-index maps; the original scans linked lists linearly
+  on every reported attack. Retention deadlines are maintained
+  incrementally so the purge timer is exact and O(1) to check.
+* **Hardened inputs and outputs**: blacklist entries are validated as
+  well-formed addresses of the recorded family before reaching firewall
+  argv; the Prometheus metrics file is written to a temp name and renamed;
+  the line splitter caps newline-less lines at 64 KiB (the original's
+  `fgets` splits at 1023 bytes); shutdown wakes source pumps blocked on a
+  full log queue instead of deadlocking.
 * **Fail-closed privilege drop**: if `SSHGUARD_USER` is set but the drop
   fails (unknown user, `setresuid` refused), bloodguard logs the error,
   cleans up, and exits non-zero instead of continuing to run as root —
