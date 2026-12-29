@@ -521,9 +521,15 @@ fn pump_child(move child: std.sys.IoChild, move sink: std.sync.Sink<LoopMsg>) ne
         }
         let text = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
         if text.len() > 0 {
+            let closed = false
             for line in move bloodguard.logsrc.feed(mut ls, text) {
-                let _ = sink.send(LoopMsg.Line(line))
+                if sink.send(LoopMsg.Line(line)) is .Err(_) {
+                    // channel closed (shutdown): stop pumping immediately
+                    closed = true
+                    break
+                }
             }
+            if closed { break }
         }
     }
     let _ = try {
@@ -554,9 +560,15 @@ fn pump_stdin(move sink: std.sync.Sink<LoopMsg>) needs { std.sys.Stdio } {
         }
         let text = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
         if text.len() > 0 {
+            let closed = false
             for line in move bloodguard.logsrc.feed(mut ls, text) {
-                let _ = sink.send(LoopMsg.Line(line))
+                if sink.send(LoopMsg.Line(line)) is .Err(_) {
+                    // channel closed (shutdown): stop pumping immediately
+                    closed = true
+                    break
+                }
             }
+            if closed { break }
         }
     }
     let _ = sink.send(LoopMsg.SourceDone)
@@ -1091,6 +1103,9 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
         std.sync.Sink.release(move fwsink)
         // closing the request channel ends the resolver worker
         std.sync.Sink.release(move reqsink)
+        // wake any source pump blocked on a full bounded queue so it can
+        // observe EOF and exit (otherwise shutdown deadlocks under flood)
+        std.sync.Channel.close(ch)
         std.sync.Shared.with_mutex(childpids) { mut v =>
             for i in 0..v.len() {
                 let pid = v[i]

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 100" width="440" height="100" role="img" aria-label="bloodguard logo">
+  <defs>
+    
+    <linearGradient id="bg-drop-grad" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#f43f5e" />
+      <stop offset="48%" stop-color="#e11d48" />
+      <stop offset="100%" stop-color="#881337" />
+    </linearGradient>
+
+    
+    <linearGradient id="bg-facet-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#4c0519" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#4c0519" stop-opacity="0.52" />
+    </linearGradient>
+
+    
+    <linearGradient id="bg-gloss-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  
+  <g transform="translate(12, 10)">
+    
+    <path d="M 40 2 C 40 2, 16 26, 10 38 C 6 46, 6 60, 15 69 C 24 78, 40 80, 40 80 C 40 80, 56 78, 65 69 C 74 60, 74 46, 70 38 C 64 26, 40 2, 40 2 Z" fill="url(#bg-drop-grad)" />
+
+    
+    <path d="M 40 2 C 40 2, 64 26, 70 38 C 74 46, 74 60, 65 69 C 56 78, 40 80, 40 80 Z" fill="url(#bg-facet-grad)" />
+
+    
+    <path d="M 40 12 C 40 12, 22 30, 18 39 C 15 45, 15 55, 22 62 C 28 68, 40 70, 40 70 C 40 70, 52 68, 58 62 C 65 55, 65 45, 62 39 C 58 30, 40 12, 40 12 Z" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="2" />
+
+    
+    <path d="M 27 33 C 23 40, 21 48, 23 55 C 24 58, 27 59, 28 56 C 27 49, 28 41, 31 35 C 32 32, 29 30, 27 33 Z" fill="url(#bg-gloss-grad)" />
+  </g>
+
+  
+  <text x="104" y="52" dominant-baseline="central" font-family="ui-sans-serif, system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif" font-size="44" letter-spacing="-1.2">
+    <tspan font-weight="800" fill="#e11d48">blood</tspan><tspan font-weight="500" fill="#64748b" dx="1">guard</tspan>
+  </text>
+</svg>
