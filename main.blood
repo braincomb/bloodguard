@@ -115,6 +115,14 @@ pub fn parse_blacklist(contents: str) -> Vec<(u64, u64, str)> {
         let addr = parts.get_cloned(3) ?? ""
         if kind != 4 && kind != 6 { continue }
         if addr.len() == 0 { continue }
+        // Hardening: only accept well-formed addresses whose family matches
+        // the recorded kind, so a malformed blacklist line can never reach
+        // firewall argv.
+        if bloodguard.ip.parse_ip(addr) is .Some(ip) {
+            if ip.kind != kind { continue }
+        } else {
+            continue
+        }
         out.push((service, kind, addr))
     }
     out
@@ -1614,4 +1622,14 @@ fn pending_has(pending: Vec<(str, bloodguard.parse.Attack)>, name: str) -> bool 
         if pending[i].0 == name { return true }
     }
     false
+}
+
+// ----- tests -----
+
+test "blacklist lines require valid matching addresses" {
+    let text = "1700000000|100|4|198.51.100.9\n1700000000|100|4|2001:db8::1\n1700000000|100|6|2001:db8::1\n1700000000|100|4|not-an-ip\n1700000000|100|4|1.2.3.4 -j ACCEPT\nmalformed\n# comment\n"
+    let entries = bloodguard.main.parse_blacklist(text)
+    assert entries.len() == 2
+    assert entries[0] == (100, 4, "198.51.100.9")
+    assert entries[1] == (100, 6, "2001:db8::1")
 }
