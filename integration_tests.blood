@@ -94,3 +94,22 @@ test "SIGHUP reloads whitelist and unblocks newly whitelisted" {
         assert out.contains("Exiting.")
     }
 }
+
+test "SIGHUP reloads blacklist: pardons removed entries and clears history" {
+    provide { std.sys.Host } {
+        if !binary_present() { return }
+        writeconf("/tmp/bgit7.conf", "BACKEND=null\nTHRESHOLD=30\nBLOCK_TIME=60\nDETECTION_TIME=60\nBLACKLIST_FILE=30:/tmp/bgitbl/bl.txt\n")?
+        let script = "mkdir -p /tmp/bgitbl && rm -f /tmp/bgitbl/log /tmp/bgitbl/bl.txt /tmp/bgitbl/tail.log && echo '1700000000|100|4|198.51.100.9' > /tmp/bgitbl/bl.txt && touch /tmp/bgitbl/tail.log && (SSHGUARD_DEBUG=1 ./main -c /tmp/bgit7.conf /tmp/bgitbl/tail.log 2>/tmp/bgitbl/log & echo $! > /tmp/bgitbl/pid) && sleep 1 && echo 'Mar  4 12:00:01 h sshd[1]: Failed password for root from 203.0.113.99 port 1 ssh2' >> /tmp/bgitbl/tail.log && echo 'Mar  4 12:00:02 h sshd[1]: Failed password for root from 203.0.113.99 port 1 ssh2' >> /tmp/bgitbl/tail.log && echo 'Mar  4 12:00:03 h sshd[1]: Failed password for root from 203.0.113.99 port 1 ssh2' >> /tmp/bgitbl/tail.log && sleep 1 && printf '' > /tmp/bgitbl/bl.txt && kill -HUP $(cat /tmp/bgitbl/pid) && sleep 1 && echo 'Mar  4 12:00:04 h sshd[1]: Failed password for root from 203.0.113.99 port 1 ssh2' >> /tmp/bgitbl/tail.log && sleep 1 && kill -TERM $(cat /tmp/bgitbl/pid) && sleep 1 && cat /tmp/bgitbl/log"
+        let out = sh(script)
+        assert out.contains("blacklist: blocking 1 addresses")
+        assert out.contains("Blocking \"203.0.113.99/32\" forever")
+        assert out.contains("blacklist: added 203.0.113.99")
+        assert out.contains("198.51.100.9: unblocking (removed from blacklist)")
+        assert out.contains("203.0.113.99: unblocking (removed from blacklist)")
+        assert out.contains("blacklist reloaded: 0 addresses")
+        let parts = out.split("blacklist reloaded: 0 addresses")
+        let tail = parts.get_cloned(parts.len() - 1) ?? ""
+        assert tail.contains("Attack from \"203.0.113.99\"")
+        assert !tail.contains("Blocking")
+    }
+}

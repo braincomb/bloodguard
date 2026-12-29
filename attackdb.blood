@@ -238,6 +238,44 @@ pub fn unblock_expired(mut db: Db, now: i64) -> Vec<(str, u64, u64, i64)> {
     out
 }
 
+/// Pardon an address completely: remove it from hell (including a permanent
+/// blacklist block), its offender history, and any pending limbo score.
+/// Used when a blacklist entry is removed from the file on reload or the
+/// address becomes whitelisted, so the next attack starts from scratch
+/// instead of re-blacklisting immediately on the old cumulated danger.
+/// Returns true when anything was removed.
+pub fn pardon(mut db: Db, addr: str) -> bool {
+    let removed = false
+    let i: u64 = 0
+    while i < db.hell.len() {
+        if db.hell[i].addr == addr {
+            let _ = db.hell.remove(i) ?? empty_attacker()
+            removed = true
+        } else {
+            i += 1
+        }
+    }
+    let j: u64 = 0
+    while j < db.offenders.len() {
+        if db.offenders[j].addr == addr {
+            let _ = db.offenders.remove(j) ?? empty_attacker()
+            removed = true
+        } else {
+            j += 1
+        }
+    }
+    let k: u64 = 0
+    while k < db.limbo.len() {
+        if db.limbo[k].addr == addr {
+            let _ = db.limbo.remove(k) ?? empty_attacker()
+            removed = true
+        } else {
+            k += 1
+        }
+    }
+    removed
+}
+
 /// Remove the finite-pardon hell entry for `addr` (used when a whitelist
 /// reload covers a currently blocked address). Returns (blocked_for, kind)
 /// when an entry was removed. Permanently blacklisted entries (pardontime 0)
@@ -483,4 +521,35 @@ test "unblock_addr leaves permanently blacklisted entries alone" {
     assert r is .Some(_)
     assert bloodguard.attackdb.unblock_addr(mut db, "9.9.9.9", 600) is .None
     assert bloodguard.attackdb.is_blocked(db, "9.9.9.9", 4)
+}
+
+test "pardon clears hell, offenders and limbo" {
+    let cfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 32,
+        subnet_ipv6: 128,
+        aggregate_subnets: false,
+        blacklist_threshold: 30,
+    }
+    let db = bloodguard.attackdb.open(cfg)
+    // cross the blacklist threshold: permanent block + offender history
+    let r = bloodguard.attackdb.report(mut db, "9.9.9.9", 4, 100, 30, 500)
+    assert r is .Some(_)
+    assert db.hell.len() == 1
+    assert db.offenders.len() == 1
+    assert bloodguard.attackdb.pardon(mut db, "9.9.9.9")
+    assert db.hell.len() == 0
+    assert db.offenders.len() == 0
+    assert !bloodguard.attackdb.is_blocked(db, "9.9.9.9", 4)
+    // second pardon finds nothing
+    assert !bloodguard.attackdb.pardon(mut db, "9.9.9.9")
+    // fresh history: a single danger-10 attack no longer blacklists
+    let r2 = bloodguard.attackdb.report(mut db, "9.9.9.9", 4, 100, 10, 600)
+    assert r2 is .None
+    // limbo score also cleared by pardon
+    assert bloodguard.attackdb.pardon(mut db, "9.9.9.9")
+    assert db.limbo.len() == 0
 }

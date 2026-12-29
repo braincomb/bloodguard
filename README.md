@@ -142,13 +142,15 @@ like the original.
   original checks on a randomized sleep of `1 + rand % (1 + BLOCK_TIME/2)`
   seconds, delaying release by up to that much — see Improvements below)
 * blacklisted entries are written as `time|service|kind|address` lines and
-  re-blocked at startup while the file persists
+  re-blocked at startup while the file persists; `SIGHUP` re-reads the file
+  live (see Improvements below)
 * `127.0.0.0/8` and `::1` are always whitelisted
 * hostnames (with at least one dot) in attacker positions are resolved;
   unresolvable attackers are ignored
 * signals `SIGINT`/`SIGTERM` shut down cleanly: source processes are
   reaped, the firewall is flushed, and the pid file is removed; `SIGHUP`
-  reloads the whitelist in place without restarting (see Improvements below)
+  reloads the whitelist and blacklist in place without restarting (see
+  Improvements below)
 * when `STATS_DIR` is set, `sshguard_parser.prom` is rewritten every minute
   with `sshguard_logs_read_total`, `sshguard_attacks_total`, and
   `sshguard_danger_total`
@@ -182,15 +184,26 @@ scoring, blacklist format) but fixes known upstream problems:
   parses, so syslog-ng `frac_digits(3)` and rsyslog high-precision logs work.
 * **Dots in process names** (upstream issue #9): `postfix-longbeach.org/smtpd`
   style names parse; the original lexer rejects them.
-* **Whitelist reload without restart** (upstream issue #17): `SIGHUP`
-  rebuilds the whitelist from its configured sources — `-w` files and
-  specs, `WHITELIST_FILE`, hostnames re-resolved through `getaddrinfo` —
-  and logs `whitelist reloaded: N entries`. Any currently blocked address
-  the new whitelist covers is released immediately (a `release` goes to the
-  firewall backend and `X: unblocking after N secs` is logged) instead of
-  waiting for its block to expire; permanently blacklisted addresses are
-  left alone because the blacklist file records them durably. `SIGINT` and
-  `SIGTERM` still shut down cleanly; the original exits on `SIGHUP` too.
+* **Whitelist and blacklist reload without restart** (upstream issue #17,
+  extended to the blacklist). `SIGHUP` rebuilds the whitelist from its
+  configured sources — `-w` files and specs, `WHITELIST_FILE`, hostnames
+  re-resolved through `getaddrinfo` — and logs `whitelist reloaded: N
+  entries`. Any currently blocked address the new whitelist covers is
+  released immediately (a `release` goes to the firewall backend and
+  `X: unblocking after N secs` is logged) instead of waiting for its block
+  to expire. `SIGHUP` also re-reads `BLACKLIST_FILE`: entries newly added
+  to the file are blocked immediately (`blacklist: blocking N new
+  addresses`), while tracked entries removed from the file are pardoned —
+  released in the firewall, removed from the block list, and their
+  offender history cleared so the next attack starts from scratch instead
+  of re-blacklisting instantly (`X: unblocking (removed from blacklist)`).
+  The whitelist wins on overlap: a blacklisted address that becomes
+  whitelisted is released (`X: unblocking (whitelisted)`), and blacklist
+  entries matching the whitelist are never blocked (at startup or reload).
+  An unreadable blacklist file keeps the current entries. The in-memory
+  blacklist set also restores the original's duplicate-append guard
+  (`blacklist: X is already blacklisted`). `SIGINT` and `SIGTERM` still
+  shut down cleanly; the original exits on `SIGHUP` too.
 * **nftables flush recreates tables** — the original's `fw_flush` deletes and
   re-initializes the tables; bloodguard now does the same (it previously
   only deleted them).

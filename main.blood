@@ -733,19 +733,27 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
     // the blocker's first act in the original: ask the backend to flush on exit
     send_fw(fwsink, bloodguard.fw.proto_flushonexit())
 
-    // blacklist: load and block everything in it at startup
+    // blacklist: load and block everything in it at startup. The in-memory
+    // set tracks every currently blacklisted address (addr -> kind) for
+    // dedupe and for SIGHUP reload diffing; the whitelist wins on overlap.
     let blocked_total: u64 = 0
+    let bl = std.Map.new<str, u64>()
     if cfg.blacklist_file.len() > 0 && cfg.blacklist_threshold > 0 {
         let contents = try { std.sys.Fs.read_text(cfg.blacklist_file)? } catch { _ => "" }
         let entries = bloodguard.main.parse_blacklist(contents)
-        if entries.len() > 0 {
-            log(LOG_INFO, "blacklist: blocking ${entries.len()} addresses", debug)
-        }
-        for e in move entries {
-            let (service, kind, addr) = e
-            let bits = if kind == 6 { cfg.ipv6_subnet } else { cfg.ipv4_subnet }
+        let nblocked: u64 = 0
+        for i in 0..entries.len() {
+            let (service, kind, addr) = entries.get_cloned(i) ?? (0, 0, "")
             let _ = service
+            if bloodguard.whitelist.is_whitelisted(wl, addr) { continue }
+            if bl.contains_str(addr) { continue }
+            let bits = if kind == 6 { cfg.ipv6_subnet } else { cfg.ipv4_subnet }
             send_fw(fwsink, bloodguard.fw.proto_block(addr, kind, bits))
+            bl.insert_str_view(addr, kind)
+            nblocked += 1
+        }
+        if nblocked > 0 {
+            log(LOG_INFO, "blacklist: blocking ${nblocked} addresses", debug)
         }
     }
 
@@ -915,7 +923,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
         log(LOG_INFO, "Now monitoring attacks.", debug)
 
         // event loop
-        event_loop(mut db, pats, mut wl, fwst, cfg, ch, fwsink, debug, blocked_total)
+        event_loop(mut db, pats, mut wl, mut bl, fwst, cfg, ch, fwsink, debug, blocked_total)
 
         // close the command channel: the writer flushes on EOF (the
         // original's flushonexit EXIT trap), then kill sources so pumps EOF
@@ -1042,6 +1050,71 @@ fn unblock_whitelisted(mut db: bloodguard.attackdb.Db, wl: bloodguard.whitelist.
     n
 }
 
+/// Reload the blacklist file on SIGHUP (upstream issue #17 semantics applied
+/// to the blacklist). Entries added to the file are blocked immediately
+/// unless whitelisted — the whitelist wins. Tracked entries no longer in
+/// the file (or now whitelisted) are pardoned: released in the firewall,
+/// removed from the block list, and their offender history is cleared so
+/// they do not re-blacklist on their next attack. An unreadable file keeps
+/// the current entries rather than pardoning everything. Returns the number
+/// of pardoned addresses.
+fn reload_blacklist(mut db: bloodguard.attackdb.Db, wl: bloodguard.whitelist.Whitelist, mut bl: std.Map<str, u64>, cfg: bloodguard.config.Config, fwsink: std.sync.Sink<str>, debug: bool, now: i64) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    if cfg.blacklist_file.len() == 0 || cfg.blacklist_threshold == 0 { return 0 }
+    let contentsopt = try {
+        let v: Option<str> = .Some(std.sys.Fs.read_text(cfg.blacklist_file)?)
+        v
+    } catch {
+        _ => Option<str>.None
+    }
+    if contentsopt is .None {
+        log(LOG_WARNING, "blacklist: could not read ${cfg.blacklist_file}; keeping current entries", debug)
+        return 0
+    }
+    let contents = contentsopt ?? ""
+    let entries = bloodguard.main.parse_blacklist(contents)
+    // additions: file entries not yet blacklisted and not whitelisted
+    let added: u64 = 0
+    for i in 0..entries.len() {
+        let (service, kind, addr) = entries.get_cloned(i) ?? (0, 0, "")
+        let _ = service
+        if bloodguard.whitelist.is_whitelisted(wl, addr) { continue }
+        if bl.contains_str(addr) { continue }
+        let bits = if kind == 6 { cfg.ipv6_subnet } else { cfg.ipv4_subnet }
+        send_fw(fwsink, bloodguard.fw.proto_block(addr, kind, bits))
+        bl.insert_str_view(addr, kind)
+        log(LOG_DEBUG, "blacklist: added ${addr}", debug)
+        added += 1
+    }
+    if added > 0 {
+        log(LOG_INFO, "blacklist: blocking ${added} new addresses", debug)
+    }
+    // removals: tracked entries absent from the file, or now whitelisted
+    let present = std.Map.new<str, u64>()
+    for i in 0..entries.len() {
+        let (service, kind, addr) = entries.get_cloned(i) ?? (0, 0, "")
+        let _ = service
+        present.insert_str_view(addr, kind)
+    }
+    let tracked = bl.keys()
+    let removed: u64 = 0
+    for i in 0..tracked.len() {
+        let addr = tracked.get_cloned(i) ?? ""
+        let kind = bl.get_cloned_str(addr) ?? 4
+        let is_wl = bloodguard.whitelist.is_whitelisted(wl, addr)
+        if is_wl || !present.contains_str(addr) {
+            let bits = if kind == 6 { cfg.ipv6_subnet } else { cfg.ipv4_subnet }
+            send_fw(fwsink, bloodguard.fw.proto_release(addr, kind, bits))
+            let _ = bloodguard.attackdb.pardon(mut db, addr)
+            let _ = bl.remove(addr)
+            let why = if is_wl { "whitelisted" } else { "removed from blacklist" }
+            log(LOG_NOTICE, "${addr}: unblocking (${why})", debug)
+            removed += 1
+        }
+    }
+    log(LOG_INFO, "blacklist reloaded: ${bl.len()} addresses", debug)
+    removed
+}
+
 fn add_spec_runtime(mut wl: bloodguard.whitelist.Whitelist, spec: str) -> bool needs { std.Unsafe, bloodguard.dns.CDns } {
     // IP or CIDR specs never need resolution
     let is_cidr = spec.contains("/")
@@ -1100,6 +1173,7 @@ fn event_loop(
     mut db: bloodguard.attackdb.Db,
     pats: bloodguard.parse.Patterns,
     mut wl: bloodguard.whitelist.Whitelist,
+    mut bl: std.Map<str, u64>,
     fwst: bloodguard.main.FwState,
     cfg: bloodguard.config.Config,
     ch: std.sync.Channel<LoopMsg>,
@@ -1162,7 +1236,8 @@ fn event_loop(
                     wl = build_whitelist(cfg, debug)
                     log(LOG_INFO, "whitelist reloaded: ${bloodguard.whitelist.entry_count(wl)} entries", debug)
                     let n = unblock_whitelisted(mut db, wl, fwsink, debug, now2)
-                    if n > 0 {
+                    let np = reload_blacklist(mut db, wl, mut bl, cfg, fwsink, debug, now2)
+                    if n > 0 || np > 0 {
                         exp = bloodguard.attackdb.next_expiry(db)
                     }
                 } else {
@@ -1176,7 +1251,7 @@ fn event_loop(
                     attacks_total += 1
                     danger_total += att.danger
                     let before = db.hell.len()
-                    handle_attack(mut db, wl, fwst, cfg, att, fwsink, debug, now2)
+                    handle_attack(mut db, wl, fwst, cfg, mut bl, att, fwsink, debug, now2)
                     if db.hell.len() > before {
                         // a new block may expire earlier than the current one
                         exp = bloodguard.attackdb.next_expiry(db)
@@ -1219,6 +1294,7 @@ fn handle_attack(
     wl: bloodguard.whitelist.Whitelist,
     fwst: bloodguard.main.FwState,
     cfg: bloodguard.config.Config,
+    mut bl: std.Map<str, u64>,
     att: bloodguard.parse.Attack,
     fwsink: std.sync.Sink<str>,
     debug: bool,
@@ -1257,7 +1333,13 @@ fn handle_attack(
         log(LOG_NOTICE, format_block_log(evt), debug)
         send_fw(fwsink, bloodguard.fw.proto_block(evt.addr, evt.kind, evt.bits))
         if evt.blacklisted && cfg.blacklist_file.len() > 0 {
-            blacklist_append(cfg.blacklist_file, now, att.service, evt.kind, evt.addr)
+            if bl.contains_str(evt.addr) {
+                log(LOG_WARNING, "blacklist: ${evt.addr} is already blacklisted", debug)
+            } else {
+                blacklist_append(cfg.blacklist_file, now, att.service, evt.kind, evt.addr)
+                bl.insert_str_view(evt.addr, evt.kind)
+                log(LOG_DEBUG, "blacklist: added ${evt.addr}", debug)
+            }
         }
     }
 }
