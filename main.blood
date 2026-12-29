@@ -588,8 +588,15 @@ fn pump_stdin(move sink: std.sync.Sink<LoopMsg>) needs { std.sys.Stdio } {
 fn write_metrics(stats_dir: str, logs_read: u64, attacks: u64, danger: u64, blocked: u64) needs { std.sys.Fs } {
     if stats_dir.len() == 0 { return }
     let path = "${stats_dir}/sshguard_parser.prom"
+    let tmp = "${path}.tmp"
     let body = "sshguard_logs_read_total ${logs_read}\nsshguard_attacks_total ${attacks}\nsshguard_danger_total ${danger}\n"
-    let _ = try { std.sys.write_text(path, body)? } catch { _ => () }
+    // write-then-rename so a scraper never reads a half-written file
+    let _ = try {
+        std.sys.write_text(tmp, body)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        _ => ()
+    }
 }
 
 // ----- pidfile -----
@@ -801,6 +808,10 @@ const DNS_CACHE_MAX: u64 = 4096
 /// loop applies backpressure to the source pumps instead of growing memory
 /// without bound.
 const LOG_QUEUE_CAP: u64 = 65536
+
+/// Maximum queued attacks awaiting hostname resolution; a flood of distinct
+/// hostnames while lookups are slow cannot grow the queue without bound.
+const DNS_PENDING_MAX: u64 = 4096
 
 fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { regex.Refused } {
     log(LOG_INFO, "bloodguard starting.", debug)
@@ -1470,11 +1481,15 @@ fn event_loop(
                     if att.kind == 0 {
                         // hostname attacker: resolve asynchronously. Queue the
                         // attack and ask the resolver worker once per name.
-                        let name = att.addr.clone()
-                        if !pending_has(pending, name) {
-                            let _ = reqsink.try_send(name.clone())
+                        // Bounded so a hostname flood cannot grow the queue
+                        // while a lookup is slow.
+                        if pending.len() < DNS_PENDING_MAX {
+                            let name = att.addr.clone()
+                            if !pending_has(pending, name) {
+                                let _ = reqsink.try_send(name.clone())
+                            }
+                            pending.push((name, att))
                         }
-                        pending.push((name, att))
                     } else {
                         let before = db.hell.len()
                         handle_attack(mut db, wl, fwst, cfg, mut bl, att, fwsink, debug, now2)
