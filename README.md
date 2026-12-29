@@ -214,6 +214,9 @@ scoring, blacklist format) but fixes known upstream problems:
   (the original only purges when the next attack is reported), and caps
   the limbo and offender tables (oldest entries evicted first) so a
   flood of distinct addresses cannot exhaust memory.
+* **Bounded log queue with backpressure**: the log-message queue is capped
+  (65,536 messages), so a log flood or a stalled loop applies backpressure
+  to the source pumps instead of growing memory without bound.
 * **nftables flush recreates tables** — the original's `fw_flush` deletes and
   re-initializes the tables; bloodguard now does the same (it previously
   only deleted them).

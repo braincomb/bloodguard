@@ -515,14 +515,14 @@ fn pump_child(move child: std.sys.IoChild, move sink: std.sync.Sink<LoopMsg>) ne
         if n == 0 {
             // EOF
             if bloodguard.logsrc.flush(mut ls) is .Some(rest) {
-                let _ = sink.try_send(LoopMsg.Line(rest))
+                let _ = sink.send(LoopMsg.Line(rest))
             }
             break
         }
         let text = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
         if text.len() > 0 {
             for line in move bloodguard.logsrc.feed(mut ls, text) {
-                let _ = sink.try_send(LoopMsg.Line(line))
+                let _ = sink.send(LoopMsg.Line(line))
             }
         }
     }
@@ -532,7 +532,7 @@ fn pump_child(move child: std.sys.IoChild, move sink: std.sync.Sink<LoopMsg>) ne
     } catch {
         _ => false
     }
-    let _ = sink.try_send(LoopMsg.SourceDone)
+    let _ = sink.send(LoopMsg.SourceDone)
     std.sync.Sink.release(move sink)
 }
 
@@ -548,18 +548,18 @@ fn pump_stdin(move sink: std.sync.Sink<LoopMsg>) needs { std.sys.Stdio } {
         }
         if n == 0 {
             if bloodguard.logsrc.flush(mut ls) is .Some(rest) {
-                let _ = sink.try_send(LoopMsg.Line(rest))
+                let _ = sink.send(LoopMsg.Line(rest))
             }
             break
         }
         let text = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
         if text.len() > 0 {
             for line in move bloodguard.logsrc.feed(mut ls, text) {
-                let _ = sink.try_send(LoopMsg.Line(line))
+                let _ = sink.send(LoopMsg.Line(line))
             }
         }
     }
-    let _ = sink.try_send(LoopMsg.SourceDone)
+    let _ = sink.send(LoopMsg.SourceDone)
     std.sync.Sink.release(move sink)
 }
 
@@ -707,6 +707,11 @@ const DNS_CACHE_TTL: i64 = 600
 /// Upper bound on resolver cache entries before it is dropped wholesale.
 const DNS_CACHE_MAX: u64 = 4096
 
+/// Capacity of the log-message queue. Bounded so a log flood or a stalled
+/// loop applies backpressure to the source pumps instead of growing memory
+/// without bound.
+const LOG_QUEUE_CAP: u64 = 65536
+
 fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { std.sys.IoError, regex.Refused } {
     log(LOG_INFO, "bloodguard starting.", debug)
 
@@ -800,7 +805,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
     let tailfiles = if cfg.positional_files.len() > 0 { cfg.positional_files.clone() } else { cfg.files.clone() }
     let nsources: u64 = if !have_files && !have_lr { 1 } else { (if tailfiles.len() > 0 { 1 } else { 0 }) + (if have_lr && cfg.positional_files.len() == 0 { 1 } else { 0 }) }
 
-    let ch = std.sync.Channel.new<LoopMsg>(0)
+    let ch = std.sync.Channel.new<LoopMsg>(LOG_QUEUE_CAP)
     // hostname resolution requests: event loop → resolver worker
     let reqch = std.sync.Channel.new<str>(0)
     let reqsink = reqch.sink()
@@ -836,7 +841,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                 } else {
                     let _ = r.try_send(true)
                     std.sync.Sink.release(move r)
-                    let _ = s2.try_send(LoopMsg.SourceDone)
+                    let _ = s2.send(LoopMsg.SourceDone)
                     std.sync.Sink.release(move s2)
                 }
                 std.sync.Shared.release_mutex(move p2)
@@ -867,7 +872,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                 } else {
                     let _ = r.try_send(true)
                     std.sync.Sink.release(move r)
-                    let _ = s2.try_send(LoopMsg.SourceDone)
+                    let _ = s2.send(LoopMsg.SourceDone)
                     std.sync.Sink.release(move s2)
                 }
                 std.sync.Shared.release_mutex(move p2)
@@ -894,7 +899,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                 } else {
                     let _ = r.try_send(true)
                     std.sync.Sink.release(move r)
-                    let _ = s2.try_send(LoopMsg.SourceDone)
+                    let _ = s2.send(LoopMsg.SourceDone)
                     std.sync.Sink.release(move s2)
                 }
                 std.sync.Shared.release_mutex(move p2)
@@ -921,7 +926,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                         // ephemeral sink: the watcher must not hold the log
                         // channel open, or producer EOF would never close it
                         let s2 = ch.sink()
-                        let _ = s2.try_send(LoopMsg.Signal(signo))
+                        let _ = s2.send(LoopMsg.Signal(signo))
                         std.sync.Sink.release(move s2)
                     }
                 }
@@ -959,7 +964,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                     }
                 }
                 if cached {
-                    let _ = s2.try_send(LoopMsg.DnsOk(name.clone(), caddr, ckind))
+                    let _ = s2.send(LoopMsg.DnsOk(name.clone(), caddr, ckind))
                 } else {
                     let resolved = provide { std.mem.Arena } {
                         bloodguard.dns.resolve_first(name)
@@ -970,9 +975,9 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                             cache.clear()
                         }
                         cache.put(name.clone(), (addr.clone(), kind, now + DNS_CACHE_TTL))
-                        let _ = s2.try_send(LoopMsg.DnsOk(name.clone(), addr, kind))
+                        let _ = s2.send(LoopMsg.DnsOk(name.clone(), addr, kind))
                     } else {
-                        let _ = s2.try_send(LoopMsg.DnsFail(name.clone()))
+                        let _ = s2.send(LoopMsg.DnsFail(name.clone()))
                     }
                 }
             }
