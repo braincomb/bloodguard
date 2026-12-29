@@ -76,10 +76,23 @@ pub struct Db {
     offenders: Vec<Attacker>,
     hell: Vec<Attacker>,
     cfg: DbConfig,
+    // Address → index maps: O(1) lookups on the attack hot path (the
+    // original scans linked lists linearly for every report).
+    limbo_idx: std.Map<str, u64>,
+    offenders_idx: std.Map<str, u64>,
+    hell_idx: std.Map<str, u64>,
 }
 
 pub fn open(move cfg: DbConfig) -> Db {
-    Db { limbo: [], offenders: [], hell: [], cfg }
+    Db {
+        limbo: [],
+        offenders: [],
+        hell: [],
+        cfg,
+        limbo_idx: std.Map.new<str, u64>(),
+        offenders_idx: std.Map.new<str, u64>(),
+        hell_idx: std.Map.new<str, u64>(),
+    }
 }
 
 /// Subnet bits used for blocking an address kind.
@@ -87,18 +100,46 @@ pub fn block_bits(db: Db, kind: u64) -> u64 {
     if kind == bloodguard.ip.KIND_V6 { db.cfg.subnet_ipv6 } else { db.cfg.subnet_ipv4 }
 }
 
-fn find_idx(v: Vec<Attacker>, addr: str, kind: u64) -> Option<u64> {
-    for i in 0..v.len() {
-        if v[i].kind == kind && v[i].addr == addr {
+/// O(1) lookup by address and kind, verified against the backing list.
+fn idx_find(idx: std.Map<str, u64>, v: Vec<Attacker>, addr: str, kind: u64) -> Option<u64> {
+    if idx.get_cloned_str(addr) is .Some(i) {
+        if i < v.len() && v[i].addr == addr && v[i].kind == kind {
             return .Some(i)
         }
     }
     .None
 }
 
+/// O(1) lookup by address only (pardon paths).
+fn idx_find_any(idx: std.Map<str, u64>, v: Vec<Attacker>, addr: str) -> Option<u64> {
+    if idx.get_cloned_str(addr) is .Some(i) {
+        if i < v.len() && v[i].addr == addr {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Append keeping the name index in sync.
+fn push_indexed(mut v: Vec<Attacker>, mut idx: std.Map<str, u64>, move item: Attacker) {
+    let at = v.len()
+    idx.insert_str_view(item.addr, at)
+    v.push(move item)
+}
+
+/// Remove element at `i` keeping the name index in sync for the shifted tail.
+fn remove_indexed(mut v: Vec<Attacker>, mut idx: std.Map<str, u64>, i: u64) -> Attacker {
+    let removed = v.remove(i) ?? empty_attacker()
+    let _ = idx.remove(removed.addr)
+    for j in i..v.len() {
+        idx.insert_str_view(v[j].addr, j)
+    }
+    removed
+}
+
 /// True when the address is currently blocked (in hell).
 pub fn is_blocked(db: Db, addr: str, kind: u64) -> bool {
-    find_idx(db.hell, addr, kind) is .Some(_)
+    idx_find(db.hell_idx, db.hell, addr, kind) is .Some(_)
 }
 
 /// Normalize an address string for tracking: masked by subnet when
@@ -115,7 +156,7 @@ pub fn purge_stale(mut db: Db, now: i64) {
     let i: u64 = 0
     while i < db.limbo.len() {
         if now - db.limbo[i].whenfirst > db.cfg.stale_threshold {
-            let _ = db.limbo.remove(i) ?? empty_attacker()
+            let _ = remove_indexed(mut db.limbo, mut db.limbo_idx, i)
         } else {
             i += 1
         }
@@ -135,7 +176,7 @@ pub fn purge_offenders(mut db: Db, now: i64) {
     let i: u64 = 0
     while i < db.offenders.len() {
         if now - db.offenders[i].whenlast > db.cfg.offender_ttl {
-            let _ = db.offenders.remove(i) ?? empty_attacker()
+            let _ = remove_indexed(mut db.offenders, mut db.offenders_idx, i)
         } else {
             i += 1
         }
@@ -183,7 +224,7 @@ fn evict_oldest_limbo(mut db: Db) {
             ot = db.limbo[i].whenfirst
         }
     }
-    let _ = db.limbo.remove(oi) ?? empty_attacker()
+    let _ = remove_indexed(mut db.limbo, mut db.limbo_idx, oi)
 }
 
 fn evict_oldest_offender(mut db: Db) {
@@ -196,7 +237,7 @@ fn evict_oldest_offender(mut db: Db) {
             ot = db.offenders[i].whenlast
         }
     }
-    let _ = db.offenders.remove(oi) ?? empty_attacker()
+    let _ = remove_indexed(mut db.offenders, mut db.offenders_idx, oi)
 }
 
 /// Report an attack. The address must already be normalized. Returns a
@@ -207,13 +248,13 @@ pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, 
         return .None
     }
     // find or create limbo entry
-    if find_idx(db.limbo, addr, kind) is .None {
+    if idx_find(db.limbo_idx, db.limbo, addr, kind) is .None {
         if db.cfg.limbo_cap > 0 {
             while db.limbo.len() >= db.cfg.limbo_cap {
                 evict_oldest_limbo(mut db)
             }
         }
-        db.limbo.push(Attacker {
+        push_indexed(mut db.limbo, mut db.limbo_idx, Attacker {
             addr: addr.clone(),
             kind,
             service,
@@ -224,15 +265,12 @@ pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, 
             pardontime: 0,
         })
     } else {
-        for a in mut db.limbo {
-            if a.kind == kind && a.addr == addr {
-                a.whenlast = now
-                a.numhits += 1
-                a.cumulated_danger += danger
-            }
-        }
+        let li0 = idx_find(db.limbo_idx, db.limbo, addr, kind) ?? 0
+        db.limbo[li0].whenlast = now
+        db.limbo[li0].numhits += 1
+        db.limbo[li0].cumulated_danger += danger
     }
-    let li = find_idx(db.limbo, addr, kind) ?? 0
+    let li = idx_find(db.limbo_idx, db.limbo, addr, kind) ?? 0
     let cumul = db.limbo[li].cumulated_danger
     if cumul < db.cfg.abuse_threshold {
         return .None
@@ -249,13 +287,13 @@ pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, 
     let offender_hits: u64 = 0
     let offender_span: i64 = 0
     let blacklisted = false
-    if find_idx(db.offenders, addr, kind) is .None {
+    if idx_find(db.offenders_idx, db.offenders, addr, kind) is .None {
         if db.cfg.offenders_cap > 0 {
             while db.offenders.len() >= db.cfg.offenders_cap {
                 evict_oldest_offender(mut db)
             }
         }
-        db.offenders.push(Attacker {
+        push_indexed(mut db.offenders, mut db.offenders_idx, Attacker {
             addr: addr.clone(),
             kind,
             service: hservice,
@@ -268,17 +306,14 @@ pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, 
         offender_hits = 1
         offender_span = hwhenlast - hwhenfirst
     } else {
-        for o in mut db.offenders {
-            if o.kind == kind && o.addr == addr {
-                o.numhits += 1
-                o.cumulated_danger += hcumul
-                o.whenlast = hwhenlast
-                offender_hits = o.numhits
-                offender_span = o.whenlast - o.whenfirst
-            }
-        }
+        let oi0 = idx_find(db.offenders_idx, db.offenders, addr, kind) ?? 0
+        db.offenders[oi0].numhits += 1
+        db.offenders[oi0].cumulated_danger += hcumul
+        db.offenders[oi0].whenlast = hwhenlast
+        offender_hits = db.offenders[oi0].numhits
+        offender_span = db.offenders[oi0].whenlast - db.offenders[oi0].whenfirst
     }
-    let oi = find_idx(db.offenders, addr, kind) ?? 0
+    let oi = idx_find(db.offenders_idx, db.offenders, addr, kind) ?? 0
     let onumhits = db.offenders[oi].numhits
     let ocumul = db.offenders[oi].cumulated_danger
     if db.cfg.blacklist_threshold > 0 && ocumul >= db.cfg.blacklist_threshold {
@@ -292,8 +327,8 @@ pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, 
         }
     }
     // move limbo entry to hell
-    let held = db.limbo.remove(li) ?? empty_attacker()
-    db.hell.push(Attacker {
+    let held = remove_indexed(mut db.limbo, mut db.limbo_idx, li)
+    push_indexed(mut db.hell, mut db.hell_idx, Attacker {
         addr: held.addr.clone(),
         kind: held.kind,
         service: held.service,
@@ -330,7 +365,7 @@ pub fn unblock_expired(mut db: Db, now: i64) -> Vec<(str, u64, u64, i64)> {
         }
         if now - a.whenlast > a.pardontime {
             out.push((a.addr.clone(), a.kind, a.service, now - a.whenlast))
-            let _ = db.hell.remove(i) ?? empty_attacker()
+            let _ = remove_indexed(mut db.hell, mut db.hell_idx, i)
         } else {
             i += 1
         }
@@ -346,32 +381,17 @@ pub fn unblock_expired(mut db: Db, now: i64) -> Vec<(str, u64, u64, i64)> {
 /// Returns true when anything was removed.
 pub fn pardon(mut db: Db, addr: str) -> bool {
     let removed = false
-    let i: u64 = 0
-    while i < db.hell.len() {
-        if db.hell[i].addr == addr {
-            let _ = db.hell.remove(i) ?? empty_attacker()
-            removed = true
-        } else {
-            i += 1
-        }
+    if idx_find_any(db.hell_idx, db.hell, addr) is .Some(i) {
+        let _ = remove_indexed(mut db.hell, mut db.hell_idx, i)
+        removed = true
     }
-    let j: u64 = 0
-    while j < db.offenders.len() {
-        if db.offenders[j].addr == addr {
-            let _ = db.offenders.remove(j) ?? empty_attacker()
-            removed = true
-        } else {
-            j += 1
-        }
+    if idx_find_any(db.offenders_idx, db.offenders, addr) is .Some(i) {
+        let _ = remove_indexed(mut db.offenders, mut db.offenders_idx, i)
+        removed = true
     }
-    let k: u64 = 0
-    while k < db.limbo.len() {
-        if db.limbo[k].addr == addr {
-            let _ = db.limbo.remove(k) ?? empty_attacker()
-            removed = true
-        } else {
-            k += 1
-        }
+    if idx_find_any(db.limbo_idx, db.limbo, addr) is .Some(i) {
+        let _ = remove_indexed(mut db.limbo, mut db.limbo_idx, i)
+        removed = true
     }
     removed
 }
@@ -381,16 +401,13 @@ pub fn pardon(mut db: Db, addr: str) -> bool {
 /// when an entry was removed. Permanently blacklisted entries (pardontime 0)
 /// are left alone — the blacklist file records them durably.
 pub fn unblock_addr(mut db: Db, addr: str, now: i64) -> Option<(i64, u64)> {
-    let i: u64 = 0
-    while i < db.hell.len() {
-        let a = db.hell[i]
-        if a.pardontime > 0 && a.addr == addr {
-            let blocked_for = now - a.whenlast
-            let kind = a.kind
-            let _ = db.hell.remove(i) ?? empty_attacker()
+    if idx_find_any(db.hell_idx, db.hell, addr) is .Some(i) {
+        if db.hell[i].pardontime > 0 {
+            let blocked_for = now - db.hell[i].whenlast
+            let kind = db.hell[i].kind
+            let _ = remove_indexed(mut db.hell, mut db.hell_idx, i)
             return .Some((blocked_for, kind))
         }
-        i += 1
     }
     .None
 }
@@ -760,4 +777,30 @@ test "limbo and offender caps evict the oldest entries" {
     let _ = bloodguard.attackdb.report(mut db, "10.0.0.2", 4, 100, 30, 1100)
     let _ = bloodguard.attackdb.report(mut db, "10.0.0.3", 4, 100, 30, 1200)
     assert db.offenders.len() == 2
+}
+
+test "indexes stay consistent across removals and re-adds" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    // limbo: A, B, C; purge A (stale), then B must be found and updated in place
+    let _ = bloodguard.attackdb.report(mut db, "1.1.1.1", 4, 100, 10, 100)
+    let _ = bloodguard.attackdb.report(mut db, "2.2.2.2", 4, 100, 10, 200)
+    let _ = bloodguard.attackdb.report(mut db, "3.3.3.3", 4, 100, 10, 300)
+    assert db.limbo.len() == 3
+    // at t=1905 only A is stale (1905-100 > 1800); B (1705) and C stay
+    bloodguard.attackdb.purge(mut db, 1905)
+    assert db.limbo.len() == 2
+    // B is still tracked: a new attack from B updates it in place (numhits 2)
+    let _ = bloodguard.attackdb.report(mut db, "2.2.2.2", 4, 100, 10, 1906)
+    assert db.limbo.len() == 2
+    let bi = bloodguard.attackdb.idx_find(db.limbo_idx, db.limbo, "2.2.2.2", 4) ?? 99
+    assert bi < 2
+    assert db.limbo[bi].numhits == 2
+    // block B and C, then both expire and both are releasable
+    let _ = bloodguard.attackdb.report(mut db, "2.2.2.2", 4, 100, 20, 1907)
+    let _ = bloodguard.attackdb.report(mut db, "3.3.3.3", 4, 100, 20, 1907)
+    assert bloodguard.attackdb.is_blocked(db, "2.2.2.2", 4)
+    assert bloodguard.attackdb.is_blocked(db, "3.3.3.3", 4)
+    let rel = bloodguard.attackdb.unblock_expired(mut db, 999999)
+    assert rel.len() == 2
+    assert !bloodguard.attackdb.is_blocked(db, "3.3.3.3", 4)
 }
