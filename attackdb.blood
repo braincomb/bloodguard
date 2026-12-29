@@ -81,6 +81,10 @@ pub struct Db {
     limbo_idx: std.Map<str, u64>,
     offenders_idx: std.Map<str, u64>,
     hell_idx: std.Map<str, u64>,
+    // Earliest monotonic second at which retention (stale limbo / expired
+    // offenders) is due; maintained incrementally so report() and the
+    // event-loop scheduler can check it in O(1).
+    purge_at: Option<i64>,
 }
 
 pub fn open(move cfg: DbConfig) -> Db {
@@ -92,6 +96,7 @@ pub fn open(move cfg: DbConfig) -> Db {
         limbo_idx: std.Map.new<str, u64>(),
         offenders_idx: std.Map.new<str, u64>(),
         hell_idx: std.Map.new<str, u64>(),
+        purge_at: .None,
     }
 }
 
@@ -187,6 +192,33 @@ pub fn purge_offenders(mut db: Db, now: i64) {
 pub fn purge(mut db: Db, now: i64) {
     purge_stale(mut db, now)
     purge_offenders(mut db, now)
+    db.purge_at = next_purge(db)
+}
+
+/// Run retention only when its earliest deadline has passed. O(1) when
+/// nothing is due, so report() stays cheap with large tables.
+pub fn purge_if_due(mut db: Db, now: i64) -> bool {
+    if db.purge_at is .Some(p) {
+        if now >= p {
+            purge(mut db, now)
+            return true
+        }
+    }
+    false
+}
+
+/// Earliest monotonic second at which retention is due (O(1)).
+pub fn purge_deadline(db: Db) -> Option<i64> {
+    db.purge_at
+}
+
+/// Note a new retention deadline, keeping the earliest.
+fn note_purge_deadline(mut db: Db, t: i64) {
+    if db.purge_at is .Some(b) {
+        if t < b { db.purge_at = .Some(t) }
+    } else {
+        db.purge_at = .Some(t)
+    }
 }
 
 /// Earliest monotonic second at which `purge` will have something to do:
@@ -243,7 +275,7 @@ fn evict_oldest_offender(mut db: Db) {
 /// Report an attack. The address must already be normalized. Returns a
 /// BlockEvt when this report crosses the abuse threshold.
 pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, now: i64) -> Option<BlockEvt> {
-    purge(mut db, now)
+    let _ = purge_if_due(mut db, now)
     if is_blocked(db, addr, kind) {
         return .None
     }
@@ -264,6 +296,7 @@ pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, 
             cumulated_danger: danger,
             pardontime: 0,
         })
+        note_purge_deadline(mut db, now + db.cfg.stale_threshold + 1)
     } else {
         let li0 = idx_find(db.limbo_idx, db.limbo, addr, kind) ?? 0
         db.limbo[li0].whenlast = now
@@ -303,6 +336,9 @@ pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, 
             cumulated_danger: hcumul,
             pardontime: 0,
         })
+        if db.cfg.offender_ttl > 0 {
+            note_purge_deadline(mut db, hwhenlast + db.cfg.offender_ttl + 1)
+        }
         offender_hits = 1
         offender_span = hwhenlast - hwhenfirst
     } else {
@@ -803,4 +839,29 @@ test "indexes stay consistent across removals and re-adds" {
     let rel = bloodguard.attackdb.unblock_expired(mut db, 999999)
     assert rel.len() == 2
     assert !bloodguard.attackdb.is_blocked(db, "3.3.3.3", 4)
+}
+
+test "purge_if_due runs retention at the exact deadline" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    assert bloodguard.attackdb.purge_deadline(db) is .None
+    // below-threshold attack at t=1000: limbo entry, deadline 1000+1800+1
+    let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000)
+    assert bloodguard.attackdb.purge_deadline(db) is .Some(2801)
+    assert !bloodguard.attackdb.purge_if_due(mut db, 2800)
+    assert db.limbo.len() == 1
+    assert bloodguard.attackdb.purge_if_due(mut db, 2801)
+    assert db.limbo.len() == 0
+    assert bloodguard.attackdb.purge_deadline(db) is .None
+}
+
+test "report purges stale limbo only when due" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    let _ = bloodguard.attackdb.report(mut db, "1.1.1.1", 4, 100, 10, 100)
+    // not due yet at 500: entry stays
+    let _ = bloodguard.attackdb.report(mut db, "2.2.2.2", 4, 100, 10, 500)
+    assert db.limbo.len() == 2
+    // at 1902 the first entry (deadline 1901) is due and purged by report
+    let _ = bloodguard.attackdb.report(mut db, "3.3.3.3", 4, 100, 10, 1902)
+    assert db.limbo.len() == 2
+    assert bloodguard.attackdb.idx_find(db.limbo_idx, db.limbo, "1.1.1.1", 4) is .None
 }

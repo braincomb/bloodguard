@@ -1373,7 +1373,7 @@ fn event_loop(
     // block can expire (idle, or only permanently blacklisted entries).
     let exp: Option<i64> = bloodguard.attackdb.next_expiry(db)
     // Earliest time stale limbo / expired offender records need purging.
-    let purge_at: Option<i64> = bloodguard.attackdb.next_purge(db)
+    let purge_at: Option<i64> = bloodguard.attackdb.purge_deadline(db)
     // Hostname attacks awaiting async resolution: (hostname, attack).
     let pending: Vec<(str, bloodguard.parse.Attack)> = []
     // Pumps that have not finished reading their source yet. Producer EOF
@@ -1431,8 +1431,8 @@ fn event_loop(
         // even when no new attack lines arrive
         if purge_at is .Some(pd) {
             if now2 >= pd {
-                bloodguard.attackdb.purge(mut db, now2)
-                purge_at = bloodguard.attackdb.next_purge(db)
+                let _ = bloodguard.attackdb.purge_if_due(mut db, now2)
+                purge_at = bloodguard.attackdb.purge_deadline(db)
             }
         }
         if got is .Ok(msg) {
@@ -1448,6 +1448,7 @@ fn event_loop(
                     if n > 0 || np > 0 {
                         exp = bloodguard.attackdb.next_expiry(db)
                     }
+                    purge_at = bloodguard.attackdb.purge_deadline(db)
                 } else {
                     log(LOG_WARNING, "Got signal ${signo}; exiting.", debug)
                     break
@@ -1476,6 +1477,7 @@ fn event_loop(
                         if db.hell.len() > blocked_total {
                             blocked_total = db.hell.len()
                         }
+                        purge_at = bloodguard.attackdb.purge_deadline(db)
                     }
                 }
             }
@@ -1505,6 +1507,7 @@ fn event_loop(
                     if db.hell.len() > blocked_total {
                         blocked_total = db.hell.len()
                     }
+                    purge_at = bloodguard.attackdb.purge_deadline(db)
                 }
                 if sources_left == 0 && pending.len() == 0 {
                     break
