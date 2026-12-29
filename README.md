@@ -382,7 +382,10 @@ event loop sleeps until: next log line | signal | earliest block expiry |
 
 ## License
 
-SSHGuard is licensed under the OpenBSD license (the ISC-style permissive
-license; see the upstream `COPYING` for its terms). bloodguard is an
-independent rewrite: it inherits no original code, but reproduces
-SSHGuard's behavior and log formats.
+bloodguard is licensed under the [MIT license](LICENSE).
+
+It is an independent rewrite: it contains no original SSHGuard code, but the
+attack grammar, log formats, firewall protocol and configuration syntax are
+derived from SSHGuard, which is licensed under the OpenBSD license (© its
+authors). See [NOTICE](NOTICE) for attribution. Built with the Blood
+toolchain, which is MIT licensed.
