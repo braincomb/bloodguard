@@ -246,30 +246,68 @@ pub fn next_purge(db: Db) -> Option<i64> {
     best
 }
 
-fn evict_oldest_limbo(mut db: Db) {
-    if db.limbo.len() == 0 { return }
-    let oi: u64 = 0
-    let ot: i64 = db.limbo[0].whenfirst
-    for i in 1..db.limbo.len() {
-        if db.limbo[i].whenfirst < ot {
-            oi = i
-            ot = db.limbo[i].whenfirst
-        }
+fn clone_attacker(a: Attacker) -> Attacker {
+    Attacker {
+        addr: a.addr.clone(),
+        kind: a.kind,
+        service: a.service,
+        whenfirst: a.whenfirst,
+        whenlast: a.whenlast,
+        numhits: a.numhits,
+        cumulated_danger: a.cumulated_danger,
+        pardontime: a.pardontime,
     }
-    let _ = remove_indexed(mut db.limbo, mut db.limbo_idx, oi)
 }
 
+/// Evict the oldest limbo entries when the cap is reached. Limbo entries
+/// are appended in whenfirst order and whenfirst never changes, so the
+/// oldest form a prefix; a chunk (1/16 of the cap) is dropped at once and
+/// the index rebuilt, keeping eviction amortized O(1) per new attacker
+/// instead of an O(n) scan per eviction.
+fn evict_oldest_limbo(mut db: Db) {
+    let n = db.limbo.len()
+    if n == 0 { return }
+    let k = if db.cfg.limbo_cap >= 16 { db.cfg.limbo_cap / 16 } else { 1 }
+    let dropn = if k < n { k } else { n }
+    let keep: Vec<Attacker> = []
+    let newidx: std.Map<str, u64> = std.Map.new<str, u64>()
+    for i in dropn..n {
+        let a = clone_attacker(db.limbo[i])
+        newidx.insert_str_view(a.addr, keep.len())
+        keep.push(a)
+    }
+    db.limbo = keep
+    db.limbo_idx = newidx
+}
+
+/// Evict the oldest (by last abuse) offender records when the cap is
+/// reached, dropping a chunk at once so eviction cost is amortized.
 fn evict_oldest_offender(mut db: Db) {
-    if db.offenders.len() == 0 { return }
-    let oi: u64 = 0
-    let ot: i64 = db.offenders[0].whenlast
-    for i in 1..db.offenders.len() {
-        if db.offenders[i].whenlast < ot {
-            oi = i
-            ot = db.offenders[i].whenlast
+    let n = db.offenders.len()
+    if n == 0 { return }
+    let k = if db.cfg.offenders_cap >= 16 { db.cfg.offenders_cap / 16 } else { 1 }
+    let dropn = if k < n { k } else { n }
+    let order: Vec<(i64, u64)> = []
+    for i in 0..n {
+        order.push((db.offenders[i].whenlast, i))
+    }
+    std.Vec.sort_by_key(mut order, { p => p.0 })
+    let dropped: std.Set<u64> = std.Set.new<u64>()
+    for i in 0..dropn {
+        let pair = order[i]
+        let _ = dropped.insert(pair.1)
+    }
+    let keep: Vec<Attacker> = []
+    let newidx: std.Map<str, u64> = std.Map.new<str, u64>()
+    for i in 0..n {
+        if !dropped.contains(i) {
+            let a = clone_attacker(db.offenders[i])
+            newidx.insert_str_view(a.addr, keep.len())
+            keep.push(a)
         }
     }
-    let _ = remove_indexed(mut db.offenders, mut db.offenders_idx, oi)
+    db.offenders = keep
+    db.offenders_idx = newidx
 }
 
 /// Report an attack. The address must already be normalized. Returns a
