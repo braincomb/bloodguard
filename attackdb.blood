@@ -25,7 +25,21 @@ pub struct DbConfig {
     subnet_ipv6: u64,
     aggregate_subnets: bool,
     blacklist_threshold: u64,
+    /// Offenders idle longer than this are forgotten (0 = keep forever,
+    /// matching the original's never-expiring offender history).
+    offender_ttl: i64,
+    /// Hard cap on tracked limbo entries; 0 = unlimited. Oldest entries are
+    /// evicted first so a flood of distinct addresses cannot grow memory
+    /// without bound.
+    limbo_cap: u64,
+    /// Hard cap on offender records; 0 = unlimited. Oldest (by last abuse)
+    /// are evicted first.
+    offenders_cap: u64,
 }
+
+pub const DEFAULT_OFFENDER_TTL: i64 = 604800
+pub const DEFAULT_LIMBO_CAP: u64 = 100000
+pub const DEFAULT_OFFENDERS_CAP: u64 = 100000
 
 pub fn default_config() -> DbConfig {
     DbConfig {
@@ -37,6 +51,9 @@ pub fn default_config() -> DbConfig {
         subnet_ipv6: 128,
         aggregate_subnets: false,
         blacklist_threshold: 0,
+        offender_ttl: DEFAULT_OFFENDER_TTL,
+        limbo_cap: DEFAULT_LIMBO_CAP,
+        offenders_cap: DEFAULT_OFFENDERS_CAP,
     }
 }
 
@@ -109,15 +126,93 @@ fn empty_attacker() -> Attacker {
     Attacker { addr: "", kind: 0, service: 0, whenfirst: 0, whenlast: 0, numhits: 0, cumulated_danger: 0, pardontime: 0 }
 }
 
+/// Forget offenders whose last abuse is older than `offender_ttl` seconds.
+/// The original keeps offender history for the entire runtime: escalation
+/// and cumulated danger never expire, and memory grows without bound.
+/// A ttl of 0 keeps the original behavior (never expire).
+pub fn purge_offenders(mut db: Db, now: i64) {
+    if db.cfg.offender_ttl <= 0 { return }
+    let i: u64 = 0
+    while i < db.offenders.len() {
+        if now - db.offenders[i].whenlast > db.cfg.offender_ttl {
+            let _ = db.offenders.remove(i) ?? empty_attacker()
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Run all retention: stale limbo entries and expired offender history.
+pub fn purge(mut db: Db, now: i64) {
+    purge_stale(mut db, now)
+    purge_offenders(mut db, now)
+}
+
+/// Earliest monotonic second at which `purge` will have something to do:
+/// the first limbo entry to go stale, or the first offender to expire.
+pub fn next_purge(db: Db) -> Option<i64> {
+    let best: Option<i64> = .None
+    for i in 0..db.limbo.len() {
+        let t = db.limbo[i].whenfirst + db.cfg.stale_threshold + 1
+        if best is .Some(b) {
+            if t < b { best = .Some(t) }
+        } else {
+            best = .Some(t)
+        }
+    }
+    if db.cfg.offender_ttl > 0 {
+        for i in 0..db.offenders.len() {
+            let t = db.offenders[i].whenlast + db.cfg.offender_ttl + 1
+            if best is .Some(b) {
+                if t < b { best = .Some(t) }
+            } else {
+                best = .Some(t)
+            }
+        }
+    }
+    best
+}
+
+fn evict_oldest_limbo(mut db: Db) {
+    if db.limbo.len() == 0 { return }
+    let oi: u64 = 0
+    let ot: i64 = db.limbo[0].whenfirst
+    for i in 1..db.limbo.len() {
+        if db.limbo[i].whenfirst < ot {
+            oi = i
+            ot = db.limbo[i].whenfirst
+        }
+    }
+    let _ = db.limbo.remove(oi) ?? empty_attacker()
+}
+
+fn evict_oldest_offender(mut db: Db) {
+    if db.offenders.len() == 0 { return }
+    let oi: u64 = 0
+    let ot: i64 = db.offenders[0].whenlast
+    for i in 1..db.offenders.len() {
+        if db.offenders[i].whenlast < ot {
+            oi = i
+            ot = db.offenders[i].whenlast
+        }
+    }
+    let _ = db.offenders.remove(oi) ?? empty_attacker()
+}
+
 /// Report an attack. The address must already be normalized. Returns a
 /// BlockEvt when this report crosses the abuse threshold.
 pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, now: i64) -> Option<BlockEvt> {
-    purge_stale(mut db, now)
+    purge(mut db, now)
     if is_blocked(db, addr, kind) {
         return .None
     }
     // find or create limbo entry
     if find_idx(db.limbo, addr, kind) is .None {
+        if db.cfg.limbo_cap > 0 {
+            while db.limbo.len() >= db.cfg.limbo_cap {
+                evict_oldest_limbo(mut db)
+            }
+        }
         db.limbo.push(Attacker {
             addr: addr.clone(),
             kind,
@@ -155,6 +250,11 @@ pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, 
     let offender_span: i64 = 0
     let blacklisted = false
     if find_idx(db.offenders, addr, kind) is .None {
+        if db.cfg.offenders_cap > 0 {
+            while db.offenders.len() >= db.cfg.offenders_cap {
+                evict_oldest_offender(mut db)
+            }
+        }
         db.offenders.push(Attacker {
             addr: addr.clone(),
             kind,
@@ -415,6 +515,9 @@ test "blacklist threshold blocks forever" {
         subnet_ipv6: 128,
         aggregate_subnets: false,
         blacklist_threshold: 30,
+        offender_ttl: DEFAULT_OFFENDER_TTL,
+        limbo_cap: DEFAULT_LIMBO_CAP,
+        offenders_cap: DEFAULT_OFFENDERS_CAP,
     }
     let db = bloodguard.attackdb.open(cfg)
     for i in 0..3u64 {
@@ -443,6 +546,9 @@ test "normalize masks by subnet" {
         subnet_ipv6: 64,
         aggregate_subnets: true,
         blacklist_threshold: 0,
+        offender_ttl: DEFAULT_OFFENDER_TTL,
+        limbo_cap: DEFAULT_LIMBO_CAP,
+        offenders_cap: DEFAULT_OFFENDERS_CAP,
     }
     let db = bloodguard.attackdb.open(cfg)
     assert bloodguard.attackdb.normalize(db, "192.168.1.137") == "192.168.1.0"
@@ -480,6 +586,9 @@ test "next_expiry ignores permanently blacklisted entries" {
         subnet_ipv6: 128,
         aggregate_subnets: false,
         blacklist_threshold: 30,
+        offender_ttl: DEFAULT_OFFENDER_TTL,
+        limbo_cap: DEFAULT_LIMBO_CAP,
+        offenders_cap: DEFAULT_OFFENDERS_CAP,
     }
     let db = bloodguard.attackdb.open(cfg)
     let r = bloodguard.attackdb.report(mut db, "9.9.9.9", 4, 100, 30, 500)
@@ -515,6 +624,9 @@ test "unblock_addr leaves permanently blacklisted entries alone" {
         subnet_ipv6: 128,
         aggregate_subnets: false,
         blacklist_threshold: 30,
+        offender_ttl: DEFAULT_OFFENDER_TTL,
+        limbo_cap: DEFAULT_LIMBO_CAP,
+        offenders_cap: DEFAULT_OFFENDERS_CAP,
     }
     let db = bloodguard.attackdb.open(cfg)
     let r = bloodguard.attackdb.report(mut db, "9.9.9.9", 4, 100, 30, 500)
@@ -533,6 +645,9 @@ test "pardon clears hell, offenders and limbo" {
         subnet_ipv6: 128,
         aggregate_subnets: false,
         blacklist_threshold: 30,
+        offender_ttl: DEFAULT_OFFENDER_TTL,
+        limbo_cap: DEFAULT_LIMBO_CAP,
+        offenders_cap: DEFAULT_OFFENDERS_CAP,
     }
     let db = bloodguard.attackdb.open(cfg)
     // cross the blacklist threshold: permanent block + offender history
@@ -552,4 +667,97 @@ test "pardon clears hell, offenders and limbo" {
     // limbo score also cleared by pardon
     assert bloodguard.attackdb.pardon(mut db, "9.9.9.9")
     assert db.limbo.len() == 0
+}
+
+test "offender ttl expires stale history but keeps fresh" {
+    let cfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 32,
+        subnet_ipv6: 128,
+        aggregate_subnets: false,
+        blacklist_threshold: 0,
+        offender_ttl: 100,
+        limbo_cap: DEFAULT_LIMBO_CAP,
+        offenders_cap: DEFAULT_OFFENDERS_CAP,
+    }
+    let db = bloodguard.attackdb.open(cfg)
+    // block at t=1000 -> offender whenlast=1000
+    let r = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 30, 1000)
+    assert r is .Some(_)
+    // fresh: still kept at t=1050
+    bloodguard.attackdb.purge(mut db, 1050)
+    assert db.offenders.len() == 1
+    // expired at t=1101 (100 > 100 ttl)
+    bloodguard.attackdb.purge(mut db, 1101)
+    assert db.offenders.len() == 0
+}
+
+test "offender ttl zero keeps history forever (original behavior)" {
+    let cfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 32,
+        subnet_ipv6: 128,
+        aggregate_subnets: false,
+        blacklist_threshold: 0,
+        offender_ttl: 0,
+        limbo_cap: DEFAULT_LIMBO_CAP,
+        offenders_cap: DEFAULT_OFFENDERS_CAP,
+    }
+    let db = bloodguard.attackdb.open(cfg)
+    let r = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 30, 1000)
+    assert r is .Some(_)
+    bloodguard.attackdb.purge(mut db, 100000000)
+    assert db.offenders.len() == 1
+}
+
+test "next_purge finds earliest limbo and offender deadlines" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    assert bloodguard.attackdb.next_purge(db) is .None
+    // limbo entry at t=1000, stale_threshold 1800 -> due at 2801
+    let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000)
+    assert bloodguard.attackdb.next_purge(db) is .Some(2801)
+    // second limbo entry later: min stays 2801
+    let _ = bloodguard.attackdb.report(mut db, "5.6.7.8", 4, 100, 10, 2000)
+    assert bloodguard.attackdb.next_purge(db) is .Some(2801)
+    // at 2801 the first entry is stale (2801-1000 = 1801 > 1800)
+    bloodguard.attackdb.purge(mut db, 2801)
+    assert db.limbo.len() == 1
+    assert bloodguard.attackdb.next_purge(db) is .Some(3801)
+}
+
+test "limbo and offender caps evict the oldest entries" {
+    let cfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 32,
+        subnet_ipv6: 128,
+        aggregate_subnets: false,
+        blacklist_threshold: 0,
+        offender_ttl: DEFAULT_OFFENDER_TTL,
+        limbo_cap: 2,
+        offenders_cap: 2,
+    }
+    let db = bloodguard.attackdb.open(cfg)
+    // three distinct below-threshold attackers with limbo_cap 2
+    let _ = bloodguard.attackdb.report(mut db, "1.1.1.1", 4, 100, 10, 100)
+    let _ = bloodguard.attackdb.report(mut db, "2.2.2.2", 4, 100, 10, 200)
+    let _ = bloodguard.attackdb.report(mut db, "3.3.3.3", 4, 100, 10, 300)
+    assert db.limbo.len() == 2
+    // the oldest (1.1.1.1) was evicted
+    let _ = bloodguard.attackdb.report(mut db, "1.1.1.1", 4, 100, 10, 400)
+    // re-adding 1.1.1.1 at t=400 evicts 2.2.2.2 (oldest whenfirst 200)
+    assert db.limbo.len() == 2
+    // offender cap: block three distinct addresses
+    let _ = bloodguard.attackdb.report(mut db, "10.0.0.1", 4, 100, 30, 1000)
+    let _ = bloodguard.attackdb.report(mut db, "10.0.0.2", 4, 100, 30, 1100)
+    let _ = bloodguard.attackdb.report(mut db, "10.0.0.3", 4, 100, 30, 1200)
+    assert db.offenders.len() == 2
 }

@@ -69,6 +69,7 @@ override with `-c`). All keys from the original are honored:
 | `BLOCK_TIME` | seconds a first-time offender stays blocked | 120 |
 | `BLOCK_TIME_MULTIPLIER` | float escalation factor per repeat offense | 2.0 |
 | `DETECTION_TIME` | seconds before unconfirmed attackers are forgotten | 1800 |
+| `OFFENDER_TTL` | seconds after which idle offender history is forgotten (`0` = never) | 604800 |
 | `IPV4_SUBNET` / `IPV6_SUBNET` | CIDR size of firewall blocks | 32 / 128 |
 | `MASK_SUBNET_BY` | `subnet` aggregates attackers sharing a subnet | off |
 | `BLACKLIST_FILE` | `threshold:path`; permanent blocks past threshold danger | off |
@@ -204,6 +205,15 @@ scoring, blacklist format) but fixes known upstream problems:
   blacklist set also restores the original's duplicate-append guard
   (`blacklist: X is already blacklisted`). `SIGINT` and `SIGTERM` still
   shut down cleanly; the original exits on `SIGHUP` too.
+* **Bounded state and expiring offender history**: the original keeps
+  offender records for the entire runtime — escalation and cumulated
+  danger never expire, and memory grows without bound under a many-IP
+  attack. bloodguard forgets offenders idle for `OFFENDER_TTL` seconds
+  (default 7 days; `0` restores the original's never-expire behavior),
+  purges stale limbo scores on a timer even when no new attacks arrive
+  (the original only purges when the next attack is reported), and caps
+  the limbo and offender tables (oldest entries evicted first) so a
+  flood of distinct addresses cannot exhaust memory.
 * **nftables flush recreates tables** — the original's `fw_flush` deletes and
   re-initializes the tables; bloodguard now does the same (it previously
   only deleted them).

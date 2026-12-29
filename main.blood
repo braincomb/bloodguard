@@ -737,6 +737,9 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
         subnet_ipv6: cfg.ipv6_subnet,
         aggregate_subnets: cfg.mask_subnet_by_subnet,
         blacklist_threshold: cfg.blacklist_threshold,
+        offender_ttl: cfg.offender_ttl,
+        limbo_cap: bloodguard.attackdb.DEFAULT_LIMBO_CAP,
+        offenders_cap: bloodguard.attackdb.DEFAULT_OFFENDERS_CAP,
     }
     let db = bloodguard.attackdb.open(dbcfg)
 
@@ -1270,6 +1273,8 @@ fn event_loop(
     // Wall-clock second of the earliest finite block expiry; .None when no
     // block can expire (idle, or only permanently blacklisted entries).
     let exp: Option<i64> = bloodguard.attackdb.next_expiry(db)
+    // Earliest time stale limbo / expired offender records need purging.
+    let purge_at: Option<i64> = bloodguard.attackdb.next_purge(db)
     // Hostname attacks awaiting async resolution: (hostname, attack).
     let pending: Vec<(str, bloodguard.parse.Attack)> = []
     // Pumps that have not finished reading their source yet. Producer EOF
@@ -1283,6 +1288,13 @@ fn event_loop(
         // Unlike the original's randomized unblock-thread sleep, this wakes
         // exactly when a block expires and never polls when idle.
         let deadline: Option<i64> = exp
+        if purge_at is .Some(p) {
+            if deadline is .Some(d) {
+                if p < d { deadline = .Some(p) }
+            } else {
+                deadline = .Some(p)
+            }
+        }
         if cfg.stats_dir.len() > 0 {
             let md = last_metrics + 60
             if deadline is .Some(d) {
@@ -1314,6 +1326,14 @@ fn event_loop(
                 if n > 0 {
                     exp = bloodguard.attackdb.next_expiry(db)
                 }
+            }
+        }
+        // forget stale limbo scores and expired offender history on time,
+        // even when no new attack lines arrive
+        if purge_at is .Some(pd) {
+            if now2 >= pd {
+                bloodguard.attackdb.purge(mut db, now2)
+                purge_at = bloodguard.attackdb.next_purge(db)
             }
         }
         if got is .Ok(msg) {

@@ -22,6 +22,8 @@ pub struct Config {
     files: Vec<str>,
     logreader: str,
     positional_files: Vec<str>,
+    // retention: offenders idle longer than this are forgotten (0 = never)
+    offender_ttl: i64,
     // misc
     pid_file: str,
     backend: str,
@@ -45,6 +47,7 @@ pub fn defaults() -> Config {
         files: [],
         logreader: "",
         positional_files: [],
+        offender_ttl: 604800,
         pid_file: "",
         backend: "",
         stats_dir: "",
@@ -121,6 +124,7 @@ fn apply_key(mut cfg: Config, key: str, val: str) {
     }
     if key == "WHITELIST_FILE" { cfg.whitelist_file = val.clone() }
     if key == "STATS_DIR" { cfg.stats_dir = val.clone() }
+    if key == "OFFENDER_TTL" { cfg.offender_ttl = parse_i64(val, cfg.offender_ttl) }
 }
 
 fn parse_u64(s: str, fallback: u64) -> u64 {
@@ -290,4 +294,13 @@ test "cli validation" {
     let args: Vec<str> = ["-p", "0"]
     let r = bloodguard.config.apply_cli(mut cfg, args)
     assert !(r is .Run(_))
+}
+
+test "offender ttl config key" {
+    let cfg = bloodguard.config.defaults()
+    assert cfg.offender_ttl == 604800
+    bloodguard.config.apply_conf_text(mut cfg, "OFFENDER_TTL=3600\n")
+    assert cfg.offender_ttl == 3600
+    bloodguard.config.apply_conf_text(mut cfg, "OFFENDER_TTL=0\n")
+    assert cfg.offender_ttl == 0
 }
