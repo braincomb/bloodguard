@@ -1,0 +1,134 @@
+// bloodguard log sources: stdin, tail -F file following, LOGREADER
+// subprocesses. Port of sshguard.in log-source selection semantics.
+
+namespace bloodguard.logsrc
+
+pub enum LogSource {
+    /// read log lines from standard input (filter/pipeline mode)
+    Stdin,
+    /// run shell command, read its stdout (LOGREADER)
+    ShellCmd(str),
+    /// tail -F -n 0 the given files
+    Tail(Vec<str>),
+}
+
+/// Select log sources by sshguard precedence:
+/// positional files, then LOGREADER+FILES, then LOGREADER, then FILES.
+/// When nothing is configured, fall back to stdin (filter mode).
+pub fn select_sources(cfg: bloodguard.config.Config) -> Vec<LogSource> {
+    let out: Vec<LogSource> = []
+    if cfg.positional_files.len() > 0 {
+        out.push(LogSource.Tail(cfg.positional_files.clone()))
+        return out
+    }
+    let have_lr = cfg.logreader.len() > 0
+    let have_files = cfg.files.len() > 0
+    if have_lr && have_files {
+        out.push(LogSource.ShellCmd(cfg.logreader.clone()))
+        out.push(LogSource.Tail(cfg.files.clone()))
+        return out
+    }
+    if have_lr {
+        out.push(LogSource.ShellCmd(cfg.logreader.clone()))
+        return out
+    }
+    if have_files {
+        out.push(LogSource.Tail(cfg.files.clone()))
+        return out
+    }
+    out.push(LogSource.Stdin)
+    out
+}
+
+/// Incremental line splitter: feed chunks, extract complete lines.
+/// Lines are terminated by \n; a trailing partial line is held back.
+pub struct LineSplit {
+    buf: str,
+}
+
+pub fn line_splitter() -> LineSplit {
+    LineSplit { buf: "" }
+}
+
+/// Feed a chunk of text; returns complete lines (with trailing \n kept,
+/// matching sshguard's fgets semantics which keep the newline).
+pub fn feed(mut ls: LineSplit, chunk: str) -> Vec<str> {
+    ls.buf.push(chunk)
+    let out: Vec<str> = []
+    loop {
+        let idx = try { ls.buf.find("\n")? } catch { NotFound { .. } => 99999999 }
+        if idx == 99999999 { break }
+        let line = ""
+        line.push(ls.buf[0..idx + 1])
+        out.push(line)
+        let rest = ""
+        if idx + 1 < ls.buf.len() {
+            rest.push(ls.buf[idx + 1..])
+        }
+        ls.buf = rest
+        continue
+    }
+    out
+}
+
+/// Flush any remaining partial line at EOF.
+pub fn flush(mut ls: LineSplit) -> Option<str> {
+    if ls.buf.len() == 0 { return .None }
+    let out = ls.buf.clone()
+    ls.buf = ""
+    .Some(out)
+}
+
+// ----- tests -----
+
+test "source selection precedence" {
+    let cfg = bloodguard.config.defaults()
+    // nothing → stdin
+    let s = bloodguard.logsrc.select_sources(cfg)
+    assert s.len() == 1
+    assert s[0] is .Stdin
+    // files only
+    cfg.files.push("/var/log/auth.log")
+    let s2 = bloodguard.logsrc.select_sources(cfg)
+    assert s2.len() == 1
+    assert s2[0] is .Tail(_)
+    // logreader + files → two sources
+    cfg.logreader = "journalctl -f"
+    let s3 = bloodguard.logsrc.select_sources(cfg)
+    assert s3.len() == 2
+    assert s3[0] is .ShellCmd(_)
+    assert s3[1] is .Tail(_)
+    // positional wins over everything
+    cfg.positional_files.push("/x")
+    let s4 = bloodguard.logsrc.select_sources(cfg)
+    assert s4.len() == 1
+    if s4[0] is .Tail(files) {
+        assert files.len() == 1
+        assert files[0] == "/x"
+    } else {
+        assert false
+    }
+}
+
+test "line splitting" {
+    let ls = bloodguard.logsrc.line_splitter()
+    let l1 = bloodguard.logsrc.feed(mut ls, "hello\nwor")
+    assert l1.len() == 1
+    assert l1[0] == "hello\n"
+    let l2 = bloodguard.logsrc.feed(mut ls, "ld\nfoo\n")
+    assert l2.len() == 2
+    assert l2[0] == "world\n"
+    assert l2[1] == "foo\n"
+    let rest = bloodguard.logsrc.flush(mut ls)
+    assert rest is .None
+}
+
+test "line splitting flush partial" {
+    let ls = bloodguard.logsrc.line_splitter()
+    let _ = bloodguard.logsrc.feed(mut ls, "partial")
+    if bloodguard.logsrc.flush(mut ls) is .Some(t) {
+        assert t == "partial"
+    } else {
+        assert false
+    }
+}

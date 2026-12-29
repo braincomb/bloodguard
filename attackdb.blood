@@ -1,0 +1,436 @@
+// bloodguard attack database: scoring and blocking engine.
+// Port of SSHGuard's blocker.c / blocklist.c semantics.
+
+namespace bloodguard.attackdb
+
+/// One tracked attacker (limbo/hell/offenders entry).
+pub struct Attacker {
+    addr: str,
+    kind: u64,
+    service: u64,
+    whenfirst: i64,
+    whenlast: i64,
+    numhits: u64,
+    cumulated_danger: u64,
+    pardontime: i64,
+}
+
+/// Engine configuration, mirroring sshguard options.
+pub struct DbConfig {
+    abuse_threshold: u64,
+    pardon_threshold: i64,
+    stale_threshold: i64,
+    block_time_multiplier: f64,
+    subnet_ipv4: u64,
+    subnet_ipv6: u64,
+    aggregate_subnets: bool,
+    blacklist_threshold: u64,
+}
+
+pub fn default_config() -> DbConfig {
+    DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 32,
+        subnet_ipv6: 128,
+        aggregate_subnets: false,
+        blacklist_threshold: 0,
+    }
+}
+
+/// Result of a report that crossed the abuse threshold.
+pub struct BlockEvt {
+    addr: str,
+    kind: u64,
+    service: u64,
+    bits: u64,
+    pardontime: i64,
+    numhits: u64,
+    attack_span: i64,
+    offender_hits: u64,
+    offender_span: i64,
+    blacklisted: bool,
+}
+
+pub struct Db {
+    limbo: Vec<Attacker>,
+    offenders: Vec<Attacker>,
+    hell: Vec<Attacker>,
+    cfg: DbConfig,
+}
+
+pub fn open(move cfg: DbConfig) -> Db {
+    Db { limbo: [], offenders: [], hell: [], cfg }
+}
+
+/// Subnet bits used for blocking an address kind.
+pub fn block_bits(db: Db, kind: u64) -> u64 {
+    if kind == bloodguard.ip.KIND_V6 { db.cfg.subnet_ipv6 } else { db.cfg.subnet_ipv4 }
+}
+
+fn find_idx(v: Vec<Attacker>, addr: str, kind: u64) -> Option<u64> {
+    for i in 0..v.len() {
+        if v[i].kind == kind && v[i].addr == addr {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// True when the address is currently blocked (in hell).
+pub fn is_blocked(db: Db, addr: str, kind: u64) -> bool {
+    find_idx(db.hell, addr, kind) is .Some(_)
+}
+
+/// Normalize an address string for tracking: masked by subnet when
+/// aggregating, unchanged otherwise. Blocking always uses subnet bits.
+pub fn normalize(db: Db, addr: str) -> str {
+    if !db.cfg.aggregate_subnets { return addr.clone() }
+    let kind = if addr.contains(":") { bloodguard.ip.KIND_V6 } else { bloodguard.ip.KIND_V4 }
+    let bits = block_bits(db, kind)
+    bloodguard.ip.normalize_masked(addr, bits)
+}
+
+/// Purge limbo entries whose first attack is older than stale_threshold.
+pub fn purge_stale(mut db: Db, now: i64) {
+    let i: u64 = 0
+    while i < db.limbo.len() {
+        if now - db.limbo[i].whenfirst > db.cfg.stale_threshold {
+            let _ = db.limbo.remove(i) ?? empty_attacker()
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn empty_attacker() -> Attacker {
+    Attacker { addr: "", kind: 0, service: 0, whenfirst: 0, whenlast: 0, numhits: 0, cumulated_danger: 0, pardontime: 0 }
+}
+
+/// Report an attack. The address must already be normalized. Returns a
+/// BlockEvt when this report crosses the abuse threshold.
+pub fn report(mut db: Db, move addr: str, kind: u64, service: u64, danger: u64, now: i64) -> Option<BlockEvt> {
+    purge_stale(mut db, now)
+    if is_blocked(db, addr, kind) {
+        return .None
+    }
+    // find or create limbo entry
+    if find_idx(db.limbo, addr, kind) is .None {
+        db.limbo.push(Attacker {
+            addr: addr.clone(),
+            kind,
+            service,
+            whenfirst: now,
+            whenlast: now,
+            numhits: 1,
+            cumulated_danger: danger,
+            pardontime: 0,
+        })
+    } else {
+        for a in mut db.limbo {
+            if a.kind == kind && a.addr == addr {
+                a.whenlast = now
+                a.numhits += 1
+                a.cumulated_danger += danger
+            }
+        }
+    }
+    let li = find_idx(db.limbo, addr, kind) ?? 0
+    let cumul = db.limbo[li].cumulated_danger
+    if cumul < db.cfg.abuse_threshold {
+        return .None
+    }
+    // snapshot of the limbo entry for event construction
+    let haddr = db.limbo[li].addr.clone()
+    let hservice = db.limbo[li].service
+    let hwhenfirst = db.limbo[li].whenfirst
+    let hwhenlast = db.limbo[li].whenlast
+    let hnumhits = db.limbo[li].numhits
+    let hcumul = db.limbo[li].cumulated_danger
+
+    let pardon = db.cfg.pardon_threshold
+    let offender_hits: u64 = 0
+    let offender_span: i64 = 0
+    let blacklisted = false
+    if find_idx(db.offenders, addr, kind) is .None {
+        db.offenders.push(Attacker {
+            addr: addr.clone(),
+            kind,
+            service: hservice,
+            whenfirst: hwhenfirst,
+            whenlast: hwhenlast,
+            numhits: 1,
+            cumulated_danger: hcumul,
+            pardontime: 0,
+        })
+        offender_hits = 1
+        offender_span = hwhenlast - hwhenfirst
+    } else {
+        for o in mut db.offenders {
+            if o.kind == kind && o.addr == addr {
+                o.numhits += 1
+                o.cumulated_danger += hcumul
+                o.whenlast = hwhenlast
+                offender_hits = o.numhits
+                offender_span = o.whenlast - o.whenfirst
+            }
+        }
+    }
+    let oi = find_idx(db.offenders, addr, kind) ?? 0
+    let onumhits = db.offenders[oi].numhits
+    let ocumul = db.offenders[oi].cumulated_danger
+    if db.cfg.blacklist_threshold > 0 && ocumul >= db.cfg.blacklist_threshold {
+        pardon = 0
+        blacklisted = true
+    } else if db.cfg.block_time_multiplier > 1.0 {
+        // C semantics: integer pardon time scaled by a float multiplier,
+        // truncated back to integer on every multiplication
+        for _i in 1..onumhits {
+            pardon = (pardon.to_f64() * db.cfg.block_time_multiplier).to_u64().to_i64()
+        }
+    }
+    // move limbo entry to hell
+    let held = db.limbo.remove(li) ?? empty_attacker()
+    db.hell.push(Attacker {
+        addr: held.addr.clone(),
+        kind: held.kind,
+        service: held.service,
+        whenfirst: held.whenfirst,
+        whenlast: held.whenlast,
+        numhits: held.numhits,
+        cumulated_danger: held.cumulated_danger,
+        pardontime: pardon,
+    })
+    .Some(BlockEvt {
+        addr: haddr,
+        kind,
+        service: hservice,
+        bits: block_bits(db, kind),
+        pardontime: pardon,
+        numhits: hnumhits,
+        attack_span: hwhenlast - hwhenfirst,
+        offender_hits,
+        offender_span,
+        blacklisted,
+    })
+}
+
+/// Release hell entries whose pardon time has passed.
+/// Returns (addr, kind, service, blocked_for) for each release, in order.
+pub fn unblock_expired(mut db: Db, now: i64) -> Vec<(str, u64, u64, i64)> {
+    let out: Vec<(str, u64, u64, i64)> = []
+    let i: u64 = 0
+    while i < db.hell.len() {
+        let a = db.hell[i]
+        if a.pardontime == 0 {
+            i += 1
+            continue
+        }
+        if now - a.whenlast > a.pardontime {
+            out.push((a.addr.clone(), a.kind, a.service, now - a.whenlast))
+            let _ = db.hell.remove(i) ?? empty_attacker()
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// Earliest wall-clock second at which a finite-pardon hell entry becomes
+/// releasable. The release condition is `now - whenlast > pardontime`, so an
+/// entry expires at `whenlast + pardontime + 1`. Returns .None when no
+/// finite-pardon entries are blocked (idle, or only blacklisted entries).
+/// Lets the event loop sleep exactly until the next unblock instead of
+/// polling on a randomized interval like the original's unblock thread.
+pub fn next_expiry(db: Db) -> Option<i64> {
+    let best: Option<i64> = .None
+    for i in 0..db.hell.len() {
+        let a = db.hell[i]
+        if a.pardontime == 0 { continue }
+        let t = a.whenlast + a.pardontime + 1
+        if best is .Some(b) {
+            if t < b { best = .Some(t) }
+        } else {
+            best = .Some(t)
+        }
+    }
+    best
+}
+
+// ----- tests -----
+
+test "below threshold does not block" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    let r = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000)
+    assert r is .None
+    let r2 = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1001)
+    assert r2 is .None
+    assert db.limbo.len() == 1
+    assert db.limbo[0].numhits == 2
+    assert db.limbo[0].cumulated_danger == 20
+}
+
+test "reaching threshold blocks" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000)
+    let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1002)
+    let r = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1004)
+    if r is .Some(evt) {
+        assert evt.pardontime == 120
+        assert evt.numhits == 3
+        assert evt.attack_span == 4
+        assert evt.offender_hits == 1
+        assert !evt.blacklisted
+    } else {
+        assert false
+    }
+    assert db.limbo.len() == 0
+    assert db.hell.len() == 1
+    assert db.offenders.len() == 1
+}
+
+test "repeat offender escalates pardon time" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    // first block
+    for i in 0..3u64 {
+        let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000 + i.to_i64())
+    }
+    // release after pardon
+    let rel = bloodguard.attackdb.unblock_expired(mut db, 1002 + 121)
+    assert rel.len() == 1
+    // attack again — second block has pardon 240
+    for i in 0..3u64 {
+        let last = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 2000 + i.to_i64())
+        if i == 2 {
+            if last is .Some(evt) {
+                assert evt.pardontime == 240
+                assert evt.offender_hits == 2
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "already blocked attackers are ignored" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    for i in 0..3u64 {
+        let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000 + i.to_i64())
+    }
+    let r = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1005)
+    assert r is .None
+    assert db.hell.len() == 1
+    assert db.limbo.len() == 0
+}
+
+test "stale limbo entries are purged" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000)
+    // 1801 seconds later, one hit — entry is stale, gets reset
+    let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000 + 1801)
+    assert db.limbo.len() == 1
+    assert db.limbo[0].numhits == 1
+    assert db.limbo[0].cumulated_danger == 10
+}
+
+test "unblock respects pardontime" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    for i in 0..3u64 {
+        let _ = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000 + i.to_i64())
+    }
+    // not yet: whenlast was 1002, pardon 120 — need now - whenlast > 120
+    let rel = bloodguard.attackdb.unblock_expired(mut db, 1002 + 120)
+    assert rel.len() == 0
+    let rel2 = bloodguard.attackdb.unblock_expired(mut db, 1002 + 121)
+    assert rel2.len() == 1
+    assert db.hell.len() == 0
+}
+
+test "blacklist threshold blocks forever" {
+    let cfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 32,
+        subnet_ipv6: 128,
+        aggregate_subnets: false,
+        blacklist_threshold: 30,
+    }
+    let db = bloodguard.attackdb.open(cfg)
+    for i in 0..3u64 {
+        let last = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 10, 1000 + i.to_i64())
+        if i == 2 {
+            if last is .Some(evt) {
+                assert evt.pardontime == 0
+                assert evt.blacklisted
+            } else {
+                assert false
+            }
+        }
+    }
+    // never expires
+    let rel = bloodguard.attackdb.unblock_expired(mut db, 9999999)
+    assert rel.len() == 0
+}
+
+test "normalize masks by subnet" {
+    let cfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 24,
+        subnet_ipv6: 64,
+        aggregate_subnets: true,
+        blacklist_threshold: 0,
+    }
+    let db = bloodguard.attackdb.open(cfg)
+    assert bloodguard.attackdb.normalize(db, "192.168.1.137") == "192.168.1.0"
+}
+
+test "next_expiry tracks the earliest finite pardon" {
+    let cfg = bloodguard.attackdb.default_config()
+    let db = bloodguard.attackdb.open(cfg)
+    assert bloodguard.attackdb.next_expiry(db) is .None
+    // block 1.2.3.4 at t=1000 (threshold 30, danger 30), pardontime 120
+    let r = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 30, 1000)
+    assert r is .Some(_)
+    assert bloodguard.attackdb.next_expiry(db) is .Some(1121)
+    // block 5.6.7.8 later: min stays 1121
+    let r2 = bloodguard.attackdb.report(mut db, "5.6.7.8", 4, 100, 30, 1010)
+    assert r2 is .Some(_)
+    assert bloodguard.attackdb.next_expiry(db) is .Some(1121)
+    // at t=1121 the first entry is releasable (1121-1000 = 121 > 120)
+    let rel = bloodguard.attackdb.unblock_expired(mut db, 1121)
+    assert rel.len() == 1
+    assert bloodguard.attackdb.next_expiry(db) is .Some(1131)
+    // release the second
+    let rel2 = bloodguard.attackdb.unblock_expired(mut db, 1131)
+    assert rel2.len() == 1
+    assert bloodguard.attackdb.next_expiry(db) is .None
+}
+
+test "next_expiry ignores permanently blacklisted entries" {
+    let cfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 32,
+        subnet_ipv6: 128,
+        aggregate_subnets: false,
+        blacklist_threshold: 30,
+    }
+    let db = bloodguard.attackdb.open(cfg)
+    let r = bloodguard.attackdb.report(mut db, "9.9.9.9", 4, 100, 30, 500)
+    if r is .Some(evt) {
+        assert evt.blacklisted
+        assert evt.pardontime == 0
+    } else {
+        assert false
+    }
+    assert bloodguard.attackdb.next_expiry(db) is .None
+}

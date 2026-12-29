@@ -1,0 +1,609 @@
+/// IPv4/IPv6 parsing, canonical formatting, masking and CIDR matching.
+namespace bloodguard.ip
+
+/// Kind codes matching SSHGuard's ADDRKIND values.
+pub const KIND_V4: u64 = 4
+pub const KIND_V6: u64 = 6
+
+fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn hexval(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a' + 10).to_u64()
+    } else {
+        (c - 'A' + 10).to_u64()
+    }
+}
+
+fn hexbyte(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { c - 'A' + 10 }
+}
+
+/// Scan one octet (1-3 digits) of a dotted quad at `pos`, validating the
+/// scanner grammar 25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]?|0.
+/// Returns (end, value) or None.
+fn scan_octet(s: str, pos: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    if pos >= n || !is_digit(s.byte(pos)) { return .None }
+    // Try the longest digit run first, then shorter prefixes: len 3 is valid
+    // only for 100-255, len 2 only with a non-zero first digit.
+    let ndig = 0
+    while pos + ndig < n && is_digit(s.byte(pos + ndig)) && ndig < 3 {
+        ndig += 1
+    }
+    if ndig == 0 { return .None }
+    let max_len = ndig
+    loop (len: u64 = max_len) {
+        if len == 0 { break .None }
+        let text = s[pos..pos + len]
+        let val = std.num.parse_u64(text) ?? 256
+        let d0 = s.byte(pos)
+        let ok = if len == 1 {
+            true
+        } else if len == 2 {
+            d0 >= '1' && d0 <= '9'
+        } else {
+            (d0 == '1' || d0 == '2') && val <= 255
+        }
+        if ok { break .Some((pos + len, val)) }
+        continue(len - 1)
+    }
+}
+
+/// Scan a dotted-quad IPv4 address starting at `pos`; returns the end offset
+/// (exclusive) of the longest valid match, or None.
+pub fn scan_ipv4_at(s: str, pos: u64) -> Option<u64> {
+    let p = pos
+    for part in 0..4u64 {
+        let r = scan_octet(s, p)
+        if r is .None { return .None }
+        let (e, _) = r ?? (0, 0)
+        p = e
+        if part < 3 {
+            if p < s.len() && s.byte(p) == '.' {
+                p += 1
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(p)
+}
+
+test "ipv4 scanning" {
+    assert scan_ipv4_at("1.2.3.4", 0) == .Some(7)
+    assert scan_ipv4_at("1.2.3.4:80", 0) == .Some(7)
+    assert scan_ipv4_at("255.255.255.255", 0) == .Some(15)
+    assert scan_ipv4_at("256.1.1.1", 0) == .None
+    assert scan_ipv4_at("01.2.3.4", 0) == .None
+    assert scan_ipv4_at("1.2.3", 0) == .None
+    assert scan_ipv4_at("0.0.0.0", 0) == .Some(7)
+    assert scan_ipv4_at("192.168.1.10", 0) == .Some(12)
+    assert scan_ipv4_at("199.199.199.199", 0) == .Some(15)
+    assert scan_ipv4_at("249.0.0.1", 0) == .Some(9)
+}
+
+/// Parse a strict dotted-quad IPv4 string into bytes.
+pub fn parse_ipv4(s: str) -> Option<[u8; 4]> {
+    if scan_ipv4_at(s, 0) is .Some(end) && end == s.len() {
+        let parts = s.split(".")
+        let out: [u8; 4] = [0, 0, 0, 0]
+        for i in 0..4u64 {
+            out[i] = (std.num.parse_u64(parts[i]) ?? 0).to_u8()
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+fn hexgroup_val(p: str) -> Option<u64> {
+    if p.len() == 0 || p.len() > 4 { return .None }
+    let v: u64 = 0
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if !is_hex(c) { return .None }
+        v = v * 16 + hexval(c)
+    }
+    .Some(v)
+}
+
+/// Parse one side of an IPv6 address (colon-separated hex groups, optional
+/// trailing embedded IPv4). Returns the list of 16-bit group values.
+fn parse_ipv6_side(text: str, ipv4_ok: bool) -> Option<Vec<u64>> {
+    if text.is_empty() { return .Some([]) }
+    let parts = text.split(":")
+    let out: Vec<u64> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.contains(".") {
+            if i + 1 != parts.len() || !ipv4_ok { return .None }
+            if parse_ipv4(p) is .Some(b) {
+                out.push((b[0].to_u64() * 256) + b[1].to_u64())
+                out.push((b[2].to_u64() * 256) + b[3].to_u64())
+            } else {
+                return .None
+            }
+        } else {
+            if hexgroup_val(p) is .Some(v) {
+                out.push(v)
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Parse a full IPv6 address string (no zone id) into 16 bytes.
+pub fn parse_ipv6(s: str) -> Option<[u8; 16]> {
+    if s.is_empty() { return .None }
+    let groups: Vec<u64> = []
+    if (try s.find("::")).ok() is .Some(dpos) {
+        let head = s[..dpos]
+        let tail = s[dpos + 2..]
+        // a second "::" anywhere in the tail is invalid
+        if tail.contains("::") { return .None }
+        let hg = parse_ipv6_side(head, false)
+        let tg = parse_ipv6_side(tail, true)
+        if hg is .None || tg is .None { return .None }
+        let h = hg ?? []
+        let t = tg ?? []
+        if h.len() + t.len() > 7 { return .None }
+        for x in h { groups.push(x) }
+        let zeros = 8 - h.len() - t.len()
+        for _ in 0..zeros { groups.push(0) }
+        for x in t { groups.push(x) }
+    } else {
+        let g = parse_ipv6_side(s, true)
+        if g is .None { return .None }
+        let gg = g ?? []
+        if gg.len() != 8 { return .None }
+        for x in gg { groups.push(x) }
+    }
+    if groups.len() != 8 { return .None }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..8u64 {
+        let v = groups[i]
+        out[i * 2] = (v / 256).to_u8()
+        out[i * 2 + 1] = (v % 256).to_u8()
+    }
+    .Some(out)
+}
+
+test "ipv6 parsing" {
+    assert parse_ipv6("::") is .Some(_)
+    assert parse_ipv6("::1") is .Some(_)
+    assert parse_ipv6("2001:db8::a11:beef:7ac0") is .Some(_)
+    assert parse_ipv6("1:2:3:4:5:6:7:8") is .Some(_)
+    assert parse_ipv6("::ffff:1.2.3.4") is .Some(_)
+    assert parse_ipv6("fe80::1%eth0") is .None
+    assert parse_ipv6("1::2::3") is .None
+    assert parse_ipv6("1:2:3:4:5:6:7") is .None
+    assert parse_ipv6("1:2:3:4:5:6:7:8:9") is .None
+    assert parse_ipv6("") is .None
+    assert parse_ipv6("hello") is .None
+    if parse_ipv6("::1") is .Some(b) {
+        assert b[15] == 1 && b[0] == 0
+    } else {
+        assert false
+    }
+    if parse_ipv6("::ffff:1.2.3.4") is .Some(b) {
+        assert b[10] == 255 && b[11] == 255 && b[12] == 1 && b[15] == 4
+    } else {
+        assert false
+    }
+}
+
+fn is_zone_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'
+}
+
+/// Scan an IPv6 address at `pos`, including an optional `%zone` suffix.
+/// Returns (end_with_zone, ip_end_without_zone) of the longest valid match.
+pub fn scan_ipv6_at(s: str, pos: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let r = pos
+    while r < n && (is_hex(s.byte(r)) || s.byte(r) == ':' || s.byte(r) == '.') {
+        r += 1
+    }
+    let ip_end = loop (end: u64 = r) {
+        if end <= pos { break 0 }
+        let candidate: view str = s[pos..end]
+        if parse_ipv6(candidate) is .Some(_) {
+            break end
+        }
+        continue(end - 1)
+    }
+    if ip_end == 0 { return .None }
+    // Optional zone id: '%' followed by one or more word characters.
+    let end = ip_end
+    if ip_end < n && s.byte(ip_end) == '%' {
+        let z = ip_end + 1
+        while z < n && is_zone_char(s.byte(z)) {
+            z += 1
+        }
+        if z > ip_end + 1 {
+            end = z
+        }
+    }
+    .Some((end, ip_end))
+}
+
+test "ipv6 scanning" {
+    assert scan_ipv6_at("2001:db8::a11:beef:7ac0", 0) == .Some((23, 23))
+    assert scan_ipv6_at("2001:db8::a11:beef:7ac0%eth0", 0) == .Some((28, 23))
+    assert scan_ipv6_at("::1", 0) == .Some((3, 3))
+    assert scan_ipv6_at("1.2.3.4", 0) == .None
+    assert scan_ipv6_at("hello", 0) == .None
+}
+
+/// Scan an IPv4-mapped IPv6 address like ::ffff:1.2.3.4 at `pos` (in the
+/// zero-compressed forms the SSHGuard scanner accepts). Returns the end
+/// offset; the caller extracts the dotted IPv4 part.
+pub fn scan_ipv4mapped6_at(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    // The address must be a run of ':' and '0' characters (a compressed zero
+    // prefix), then ffff (case insensitive), ':', then a dotted quad.
+    // Scanner forms: 0-5 compressed zero groups then ffff then ipv4.
+    let r = pos
+    // scan the maximal run of ':', '0', 'f', 'F' chars
+    while r < n && (s.byte(r) == ':' || s.byte(r) == '0' || s.byte(r) == 'f' || s.byte(r) == 'F') {
+        r += 1
+    }
+    // validate: run must end with ":ffff:" (case-insensitive) with a valid
+    // compressed-zero form before it, and be followed by an IPv4 quad.
+    loop (end: u64 = r) {
+        if end <= pos + 6 { break .None }
+        let candidate: view str = s[pos..end]
+        if valid_zero_prefix_then_ffff(candidate) {
+            if scan_ipv4_at(s, end) is .Some(v4end) {
+                break .Some(v4end)
+            }
+        }
+        continue(end - 1)
+    }
+}
+
+/// Check that text is a compressed-zero IPv6 prefix ending in "ffff:",
+/// e.g. "::ffff:", "0:0:0:ffff:", "0::0:ffff:" etc. Input ends after the
+/// final ':'; forms follow the scanner's IPV4MAPPED6 alternatives.
+fn valid_zero_prefix_then_ffff(t: str) -> bool {
+    let n = t.len()
+    if n < 6 { return false }
+    // ends with ffff:
+    let tail: view str = t[n - 5..]
+    if !eq_ascii_lower(tail, "ffff:") { return false }
+    let head: view str = t[..n - 5]
+    // head must be built only of ':' and '0' and be a compressed-zero form:
+    // variants per scanner: 0-5 groups of 1-4 zeros with colons, possibly compressed
+    if head.len() == 0 { return false }
+    for i in 0..head.len() {
+        let c = head.byte(i)
+        if c != ':' && c != '0' { return false }
+    }
+    // must contain at least one ':'
+    head.contains(":")
+}
+
+fn eq_ascii_lower(s: str, lower: str) -> bool {
+    if s.len() != lower.len() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != lower.byte(i) { return false }
+    }
+    true
+}
+
+test "ipv4-mapped scanning" {
+    assert scan_ipv4mapped6_at("::ffff:1.2.3.4", 0) == .Some(14)
+    assert scan_ipv4mapped6_at("::ffff:1.2.3.4:55990", 0) == .Some(14)
+    assert scan_ipv4mapped6_at("0:0:0:0:0:ffff:1.2.3.4", 0) == .Some(22)
+    assert scan_ipv4mapped6_at("::FFFF:10.42.42.135", 0) == .Some(19)
+    assert scan_ipv4mapped6_at("1.2.3.4", 0) == .None
+}
+
+/// A parsed IP address in binary form. IPv4 uses the first 4 bytes.
+@derive(Copy, std.Eq)
+pub struct Ip {
+    bytes: [u8; 16],
+    kind: u64,
+}
+
+const HEXDIGITS: str = "0123456789abcdef"
+
+/// Parse a full IP address string (either family, no zone id).
+pub fn parse_ip(s: str) -> Option<Ip> {
+    if parse_ipv4(s) is .Some(b4) {
+        let bytes: [u8; 16] = [0; 16]
+        for i in 0..4u64 { bytes[i] = b4[i] }
+        .Some(Ip { bytes, kind: KIND_V4 })
+    } else if parse_ipv6(s) is .Some(b6) {
+        .Some(Ip { bytes: b6, kind: KIND_V6 })
+    } else {
+        .None
+    }
+}
+
+fn push_hex(mut out: str, v: u64) {
+    // minimal hex representation, no leading zeros
+    if v == 0 {
+        out.push("0")
+        return
+    }
+    let digits: Vec<u64> = []
+    let x = v
+    while x > 0 {
+        digits.push(x % 16)
+        x /= 16
+    }
+    loop (i: u64 = digits.len()) {
+        if i == 0 { break }
+        let d = digits[i - 1]
+        out.push(HEXDIGITS[d..d + 1])
+        continue(i - 1)
+    }
+}
+
+test "hex formatting" {
+    let s = ""
+    push_hex(mut s, 0)
+    assert s == "0"
+    let t = ""
+    push_hex(mut t, 0xbeef)
+    assert t == "beef"
+    let u = ""
+    push_hex(mut u, 0x00f0)
+    assert u == "f0"
+}
+
+fn is_ipv4_mapped(b: [u8; 16]) -> bool {
+    for i in 0..10u64 {
+        if b[i] != 0 { return false }
+    }
+    b[10] == 255 && b[11] == 255
+}
+
+fn is_ipv4_compat(b: [u8; 16]) -> bool {
+    for i in 0..12u64 {
+        if b[i] != 0 { return false }
+    }
+    // exclude :: and ::1
+    b[12] != 0 || b[13] != 0 || b[14] != 0 || b[15] > 1
+}
+
+/// Format an IP the way inet_ntop does: dotted quad for IPv4 (and for
+/// IPv4-mapped/compatible IPv6), compressed lowercase hex otherwise.
+pub fn format_ip(ip: Ip) -> str {
+    if ip.kind == KIND_V4 {
+        return "${ip.bytes[0]}.${ip.bytes[1]}.${ip.bytes[2]}.${ip.bytes[3]}"
+    }
+    let b = ip.bytes
+    if is_ipv4_mapped(b) {
+        return "::ffff:${b[12]}.${b[13]}.${b[14]}.${b[15]}"
+    }
+    if is_ipv4_compat(b) {
+        return "::${b[12]}.${b[13]}.${b[14]}.${b[15]}"
+    }
+    // groups
+    let groups: Vec<u64> = []
+    for i in 0..8u64 {
+        groups.push(b[i * 2].to_u64() * 256 + b[i * 2 + 1].to_u64())
+    }
+    // longest run of zero groups (length >= 2)
+    let best_start: u64 = 8
+    let best_len: u64 = 0
+    let cur_start: u64 = 8
+    let cur_len: u64 = 0
+    for i in 0..8u64 {
+        if groups[i] == 0 {
+            if cur_len == 0 { cur_start = i }
+            cur_len += 1
+            if cur_len > best_len {
+                best_len = cur_len
+                best_start = cur_start
+            }
+        } else {
+            cur_len = 0
+        }
+    }
+    if best_len < 2 {
+        best_len = 0
+        best_start = 8
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if i == best_start {
+            out.push("::")
+            i += best_len
+        } else {
+            if out.len() > 0 && !out.ends_with(":") {
+                out.push(":")
+            }
+            push_hex(mut out, groups[i])
+            i += 1
+        }
+    }
+    out
+}
+
+test "ipv6 formatting" {
+    if parse_ip("2001:db8:0:0:0:0:0:1") is .Some(ip) {
+        assert format_ip(ip) == "2001:db8::1"
+    } else {
+        assert false
+    }
+    if parse_ip("::") is .Some(ip) {
+        assert format_ip(ip) == "::"
+    } else {
+        assert false
+    }
+    if parse_ip("::ffff:1.2.3.4") is .Some(ip) {
+        assert format_ip(ip) == "::ffff:1.2.3.4"
+    } else {
+        assert false
+    }
+    if parse_ip("1.2.3.4") is .Some(ip) {
+        assert format_ip(ip) == "1.2.3.4"
+    } else {
+        assert false
+    }
+    if parse_ip("2001:0:0:1:0:0:0:1") is .Some(ip) {
+        assert format_ip(ip) == "2001:0:0:1::1"
+    } else {
+        assert false
+    }
+}
+
+/// Mask off the host portion of `ip` beyond `bits` network bits.
+pub fn mask_ip(ip: Ip, bits: u64) -> Ip {
+    let nbytes = if ip.kind == KIND_V4 { 4 } else { 16 }
+    let total = nbytes * 8
+    if bits >= total { return ip }
+    let out = ip
+    for i in 0..nbytes {
+        let bitpos = i * 8
+        if bitpos >= bits {
+            out.bytes[i] = 0
+        } else if bitpos + 8 > bits {
+            let keep = bits - bitpos
+            let shift = 8 - keep
+            let mask = 256 - (1 << shift)
+            out.bytes[i] = out.bytes[i] & mask.to_u8()
+        }
+    }
+    out
+}
+
+/// True when `ip` falls inside the CIDR block `base`/`bits`.
+pub fn ip_in_cidr(ip: Ip, base: Ip, bits: u64) -> bool {
+    if ip.kind != base.kind { return false }
+    mask_ip(ip, bits) == mask_ip(base, bits)
+}
+
+/// Normalize the textual address: parse, mask to `bits`, reformat.
+/// Returns the input unchanged when it doesn't parse.
+pub fn normalize_masked(addr: str, bits: u64) -> str {
+    if parse_ip(addr) is .Some(ip) {
+        let total = if ip.kind == KIND_V4 { 32 } else { 128 }
+        if bits >= total {
+            addr
+        } else {
+            format_ip(mask_ip(ip, bits))
+        }
+    } else {
+        addr
+    }
+}
+
+test "masking and cidr" {
+    if parse_ip("192.168.1.77") is .Some(ip) {
+        assert format_ip(mask_ip(ip, 24)) == "192.168.1.0"
+        assert format_ip(mask_ip(ip, 32)) == "192.168.1.77"
+        if parse_ip("192.168.1.0") is .Some(base) {
+            assert ip_in_cidr(ip, base, 24)
+            assert ip_in_cidr(ip, base, 25)
+        } else {
+            assert false
+        }
+        if parse_ip("192.168.1.128") is .Some(base) {
+            assert !ip_in_cidr(ip, base, 25)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if parse_ip("2001:db8:abcd:1234::1") is .Some(ip) {
+        assert format_ip(mask_ip(ip, 32)) == "2001:db8::"
+        assert format_ip(mask_ip(ip, 64)) == "2001:db8:abcd:1234::"
+    } else {
+        assert false
+    }
+    assert normalize_masked("192.168.1.77", 24) == "192.168.1.0"
+    assert normalize_masked("192.168.1.77", 32) == "192.168.1.77"
+}
+
+fn must_ip(s: str) -> Ip {
+    if parse_ip(s) is .Some(ip) { ip } else { Ip { bytes: [0; 16], kind: 0 } }
+}
+
+test "cidr membership" {
+    let ip = must_ip("10.0.0.5")
+    let base = must_ip("10.0.0.0")
+    assert ip_in_cidr(ip, base, 8)
+    assert ip_in_cidr(ip, base, 24)
+    assert !ip_in_cidr(ip, base, 32)
+    let base2 = must_ip("10.0.0.4")
+    assert ip_in_cidr(ip, base2, 30)
+    let base3 = must_ip("10.0.0.6")
+    assert !ip_in_cidr(ip, base3, 31)
+}
+
+fn is_host_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'
+}
+
+/// Scan a hostname at `pos` matching ([-a-zA-Z0-9]+\.)+[-a-zA-Z0-9]+
+/// (at least one dot). Returns the end offset of the longest match.
+pub fn scan_hostname_at(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    // greedy scan of hostname characters and dots, then trim trailing dots
+    let r = pos
+    while r < n && (is_host_char(s.byte(r)) || s.byte(r) == '.') {
+        r += 1
+    }
+    // the longest valid match: labels separated by single dots, at least one
+    // dot; trailing dots don't count. Walk back over trailing dots first.
+    loop (end: u64 = r) {
+        if end <= pos { break .None }
+        if valid_hostname(s[pos..end]) {
+            break .Some(end)
+        }
+        continue(end - 1)
+    }
+}
+
+fn valid_hostname(t: str) -> bool {
+    if t.len() < 3 { return false }
+    if !t.contains(".") { return false }
+    let labels = t.split(".")
+    for i in 0..labels.len() {
+        let l = labels[i]
+        if l.len() == 0 { return false }
+        for j in 0..l.len() {
+            if !is_host_char(l.byte(j)) { return false }
+        }
+    }
+    true
+}
+
+test "hostname scanning" {
+    assert scan_hostname_at("friend.example.com", 0) == .Some(18)
+    assert scan_hostname_at("friend.example.com ", 0) == .Some(18)
+    assert scan_hostname_at("localhost", 0) == .None
+    assert scan_hostname_at("a.b", 0) == .Some(3)
+    assert scan_hostname_at("a.b:", 0) == .Some(3)
+}
+
+/// Structural equality of two IPs.
+pub fn ip_eq(a: Ip, b: Ip) -> bool {
+    if a.kind != b.kind { return false }
+    for i in 0..16u64 {
+        if a.bytes[i] != b.bytes[i] { return false }
+    }
+    true
+}
+
+/// Kind code of an Ip (KIND_V4 or KIND_V6).
+pub fn ip_kind(ip: Ip) -> u64 {
+    ip.kind
+}

@@ -1,0 +1,516 @@
+// bloodguard firewall backends: iptables, ipset, nftables sets, firewalld, null.
+// Port of SSHGuard's sshg-fw-*.sh shell backends. Commands are generated
+// purely (for testability); execution happens in the main loop.
+// External backends speaking the sshguard fw protocol are also supported.
+
+namespace bloodguard.fw
+
+pub enum FwKind {
+    Null,
+    Iptables,
+    Ipset,
+    Nft,
+    Firewalld,
+    External(str),
+}
+
+/// Map a BACKEND config value (a path in classic sshguard, or a plain
+/// backend name in bloodguard) to a backend kind.
+pub fn from_config(backend: str) -> FwKind {
+    if backend.contains("firewalld") { return FwKind.Firewalld }
+    if backend.contains("iptables") { return FwKind.Iptables }
+    if backend.contains("ipset") { return FwKind.Ipset }
+    if backend.contains("nft") { return FwKind.Nft }
+    if backend.contains("null") { return FwKind.Null }
+    if backend == "" { return FwKind.Null }
+    FwKind.External(backend.clone())
+}
+
+fn proto(kind: u64) -> str {
+    if kind == 6 { "ip6" } else { "ip" }
+}
+
+fn iptables_bin(kind: u64) -> str {
+    if kind == 6 { "ip6tables" } else { "iptables" }
+}
+
+/// Commands to initialize the backend (run at startup).
+pub fn init_cmds(fw: FwKind, iptables_w: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if fw is .Iptables {
+        out.push(iptables_argv(iptables_bin(4), iptables_w, ["-L", "-n"]))
+    }
+    if fw is .Ipset {
+        out.push(["ipset", "-quiet", "create", "-exist", "sshguard4", "hash:net", "family", "inet"])
+        out.push(["ipset", "-quiet", "create", "-exist", "sshguard6", "hash:net", "family", "inet6"])
+    }
+    if fw is .Nft {
+        for k in move nft_init_lines() {
+            out.push(k)
+        }
+    }
+    if fw is .Firewalld {
+        out.push(["firewall-cmd", "--quiet", "--permanent", "--new-ipset=sshguard4", "--type=hash:net", "--option=family=inet"])
+        out.push(["firewall-cmd", "--quiet", "--permanent", "--add-rich-rule=rule family=ipv4 source ipset=sshguard4 drop"])
+        out.push(["firewall-cmd", "--quiet", "--permanent", "--new-ipset=sshguard6", "--type=hash:net", "--option=family=inet6"])
+        out.push(["firewall-cmd", "--quiet", "--permanent", "--add-rich-rule=rule family=ipv6 source ipset=sshguard6 drop"])
+        out.push(["firewall-cmd", "--quiet", "--reload"])
+    }
+    out
+}
+
+fn iptables_argv(bin: str, w: bool, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [bin.clone()]
+    if w { out.push("-w") }
+    for i in 0..rest.len() {
+        out.push(rest.get_cloned(i) ?? "")
+    }
+    out
+}
+
+fn nft_init_lines() -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for fam in 0..2u64 {
+        let p = if fam == 0 { "ip" } else { "ip6" }
+        let addrtype = if fam == 0 { "ipv4_addr" } else { "ipv6_addr" }
+        out.push(["nft", "add", "table", p.clone(), "sshguard"])
+        out.push(["nft", "add", "chain", p.clone(), "sshguard", "blacklist { type filter hook input priority -10 ; }"])
+        out.push(["nft", "add", "set", p.clone(), "sshguard", "attackers { type ${addrtype}; flags interval; }"])
+        out.push(["nft", "add", "rule", p.clone(), "sshguard", "blacklist", "${p} saddr @attackers drop"])
+    }
+    out
+}
+
+/// Commands to block addr/bits of the given kind.
+pub fn block_cmds(fw: FwKind, addr: str, kind: u64, bits: u64, iptables_w: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let cidr = "${addr}/${bits}"
+    if fw is .Null {
+        // nothing — logged by main
+    }
+    if fw is .Iptables {
+        let bin = iptables_bin(kind)
+        if iptables_w {
+            out.push(["${bin}", "-w", "-I", "sshguard", "-s", cidr.clone(), "-j", "DROP"])
+        } else {
+            out.push(["${bin}", "-I", "sshguard", "-s", cidr.clone(), "-j", "DROP"])
+        }
+    }
+    if fw is .Ipset {
+        out.push(["ipset", "-quiet", "add", "-exist", "sshguard${kind}", cidr.clone()])
+    }
+    if fw is .Nft {
+        out.push(["nft", "add", "element", proto(kind), "sshguard", "attackers", "{ ${cidr} }"])
+    }
+    if fw is .Firewalld {
+        out.push(["firewall-cmd", "--quiet", "--ipset=sshguard${kind}", "--add-entry=${cidr}"])
+    }
+    out
+}
+
+/// Commands to release addr/bits of the given kind.
+pub fn release_cmds(fw: FwKind, addr: str, kind: u64, bits: u64, iptables_w: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let cidr = "${addr}/${bits}"
+    if fw is .Iptables {
+        let bin = iptables_bin(kind)
+        if iptables_w {
+            out.push(["${bin}", "-w", "-D", "sshguard", "-s", cidr.clone(), "-j", "DROP"])
+        } else {
+            out.push(["${bin}", "-D", "sshguard", "-s", cidr.clone(), "-j", "DROP"])
+        }
+    }
+    if fw is .Ipset {
+        out.push(["ipset", "-quiet", "del", "-exist", "sshguard${kind}", cidr.clone()])
+    }
+    if fw is .Nft {
+        out.push(["nft", "delete", "element", proto(kind), "sshguard", "attackers", "{ ${cidr} }"])
+    }
+    if fw is .Firewalld {
+        out.push(["firewall-cmd", "--quiet", "--ipset=sshguard${kind}", "--remove-entry=${cidr}"])
+    }
+    out
+}
+
+/// Commands to flush all blocked addresses.
+pub fn flush_cmds(fw: FwKind, iptables_w: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if fw is .Iptables {
+        out.push(iptables_argv("iptables", iptables_w, ["-F", "sshguard"]))
+        out.push(iptables_argv("ip6tables", iptables_w, ["-F", "sshguard"]))
+    }
+    if fw is .Ipset {
+        out.push(["ipset", "-quiet", "flush", "sshguard4"])
+        out.push(["ipset", "-quiet", "flush", "sshguard6"])
+    }
+    if fw is .Nft {
+        // flush = fin + init (the original's fw_flush): delete and recreate tables
+        out.push(["nft", "delete", "table", "ip", "sshguard"])
+        out.push(["nft", "delete", "table", "ip6", "sshguard"])
+        for line in move nft_init_lines() {
+            out.push(line)
+        }
+    }
+    if fw is .Firewalld {
+        out.push(["firewall-cmd", "--quiet", "--reload"])
+    }
+    out
+}
+
+/// The sshguard fw-protocol text command for an external backend.
+pub fn proto_block(addr: str, kind: u64, bits: u64) -> str {
+    "block ${addr} ${kind} ${bits}\n"
+}
+
+pub fn proto_release(addr: str, kind: u64, bits: u64) -> str {
+    "release ${addr} ${kind} ${bits}\n"
+}
+
+
+pub fn proto_flush() -> str {
+    "flush\n"
+}
+
+pub fn proto_flushonexit() -> str {
+    "flushonexit\n"
+}
+
+pub enum ProtoOp {
+    Block,
+    Release,
+    Flush,
+    FlushOnExit,
+    Bad,
+}
+
+pub struct ProtoCmd {
+    pub op: ProtoOp,
+    pub addr: str,
+    pub kind: u64,
+    pub bits: u64,
+}
+
+/// Parse one fw-protocol line ("block 1.2.3.4 4 32", "release ...",
+/// "flush", "flushonexit"). Used by the builtin-backend writer.
+pub fn parse_proto(line: str) -> ProtoCmd {
+    let t = line.trim()
+    if t == "flush" { return ProtoCmd { op: ProtoOp.Flush, addr: "", kind: 0, bits: 0 } }
+    if t == "flushonexit" { return ProtoCmd { op: ProtoOp.FlushOnExit, addr: "", kind: 0, bits: 0 } }
+    let parts = t.split(" ")
+    if parts.len() >= 4 {
+        let op = parts[0]
+        let kind = if bloodguard.scan.scan_uint_at(parts[2], 0) is .Some((_e, v)) { v } else { 0 }
+        let bits = if bloodguard.scan.scan_uint_at(parts[3], 0) is .Some((_e2, v2)) { v2 } else { 0 }
+        if op == "block" { return ProtoCmd { op: ProtoOp.Block, addr: parts[1].clone(), kind: kind, bits: bits } }
+        if op == "release" { return ProtoCmd { op: ProtoOp.Release, addr: parts[1].clone(), kind: kind, bits: bits } }
+    }
+    ProtoCmd { op: ProtoOp.Bad, addr: "", kind: 0, bits: 0 }
+}
+
+/// One firewall invocation. `argv` is the command; when `stdin` is non-empty
+/// it is fed to the process stdin — batch loaders (iptables-restore,
+/// `ipset restore`) accept many entries in a single invocation, which fixes
+/// the original's one-process-per-blacklist-entry startup bottleneck
+/// (upstream issue #18: a 38k-entry blacklist took >10 minutes on nftables).
+pub struct FwBatch {
+    pub argv: Vec<str>,
+    pub stdin: str,
+}
+
+/// Result of planning a batch of protocol lines.
+pub struct BatchPlan {
+    pub cmds: Vec<FwBatch>,
+    pub flush_on_exit: bool,
+}
+
+fn imin(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Entries per stdin-fed batch invocation (keeps a single bad entry from
+/// failing an arbitrarily large transaction; well within argv/stdin limits).
+fn stdin_chunk() -> u64 { 4096 }
+
+/// Elements per nft element-list invocation (argv length safety).
+fn nft_chunk() -> u64 { 512 }
+
+/// Batched block commands for a list of CIDRs ("addr/bits") of one address
+/// family. Returns an empty list for backends without a batch form (null,
+/// firewalld); callers then fall back to per-entry commands.
+pub fn block_batch_cmds(fw: FwKind, kind: u64, cidrs: Vec<str>, iptables_w: bool) -> Vec<FwBatch> {
+    let out: Vec<FwBatch> = []
+    if cidrs.len() == 0 { return out }
+    if fw is .Iptables {
+        let bin = if kind == 6 { "ip6tables-restore" } else { "iptables-restore" }
+        let i: u64 = 0
+        while i < cidrs.len() {
+            let endi = imin(i + stdin_chunk(), cidrs.len())
+            let argv: Vec<str> = [bin.clone()]
+            if iptables_w { argv.push("-w") }
+            argv.push("--noflush")
+            let body = "*filter\n"
+            for j in i..endi {
+                body.push("-I sshguard -s ${cidrs.get_cloned(j) ?? ""} -j DROP\n")
+            }
+            body.push("COMMIT\n")
+            out.push(FwBatch { argv: argv, stdin: body })
+            i = endi
+        }
+    }
+    if fw is .Ipset {
+        let setname = if kind == 6 { "sshguard6" } else { "sshguard4" }
+        let i: u64 = 0
+        while i < cidrs.len() {
+            let endi = imin(i + stdin_chunk(), cidrs.len())
+            let body = ""
+            for j in i..endi {
+                body.push("add ${setname} ${cidrs.get_cloned(j) ?? ""}\n")
+            }
+            out.push(FwBatch { argv: ["ipset", "-quiet", "-exist", "restore"], stdin: body })
+            i = endi
+        }
+    }
+    if fw is .Nft {
+        let p = proto(kind)
+        let i: u64 = 0
+        while i < cidrs.len() {
+            let endi = imin(i + nft_chunk(), cidrs.len())
+            let list = ""
+            for j in i..endi {
+                if j > i { list.push(", ") }
+                list.push(cidrs.get_cloned(j) ?? "")
+            }
+            out.push(FwBatch { argv: ["nft", "add", "element", p.clone(), "sshguard", "attackers", "{ ${list} }"], stdin: "" })
+            i = endi
+        }
+    }
+    out
+}
+
+/// Translate one protocol line into argv commands for builtin backends.
+pub fn proto_to_argv(line: str, fw: FwKind, iptables_w: bool) -> Vec<Vec<str>> {
+    let c = parse_proto(line)
+    if c.op is .Block { return block_cmds(fw, c.addr, c.kind, c.bits, iptables_w) }
+    if c.op is .Release { return release_cmds(fw, c.addr, c.kind, c.bits, iptables_w) }
+    if c.op is .Flush { return flush_cmds(fw, iptables_w) }
+    let empty: Vec<Vec<str>> = []
+    empty
+}
+
+fn emit_block_bucket(mut out: Vec<FwBatch>, fw: FwKind, kind: u64, move cidrs: Vec<str>, iptables_w: bool) {
+    if cidrs.len() == 0 { return }
+    let batches = block_batch_cmds(fw, kind, cidrs, iptables_w)
+    if batches.len() > 0 {
+        for b in move batches { out.push(b) }
+        return
+    }
+    // backend without a batch form: per-entry commands
+    for c in move cidrs {
+        let sl = c.split("/")
+        if sl.len() >= 2 {
+            let bits = if bloodguard.scan.scan_uint_at(sl[1], 0) is .Some((_e, v)) { v } else { 0 }
+            for a in move block_cmds(fw, sl[0], kind, bits, iptables_w) {
+                out.push(FwBatch { argv: a, stdin: "" })
+            }
+        }
+    }
+}
+
+fn flush_buckets(mut out: Vec<FwBatch>, fw: FwKind, mut b4: Vec<str>, mut b6: Vec<str>, iptables_w: bool) {
+    if b4.len() > 0 {
+        let taken = std.mem.take(mut b4)
+        emit_block_bucket(mut out, fw, 4, move taken, iptables_w)
+    }
+    if b6.len() > 0 {
+        let taken = std.mem.take(mut b6)
+        emit_block_bucket(mut out, fw, 6, move taken, iptables_w)
+    }
+}
+
+/// Plan the execution of a drained batch of protocol lines. Block lines are
+/// coalesced into batched commands per address family; release/flush lines
+/// execute in order between batches. This is what makes a large blacklist
+/// load in a handful of invocations instead of one process per entry.
+pub fn batch_plan(move lines: Vec<str>, fw: FwKind, iptables_w: bool) -> BatchPlan {
+    let out: Vec<FwBatch> = []
+    let b4: Vec<str> = []
+    let b6: Vec<str> = []
+    let flush_on_exit = false
+    for line in move lines {
+        let c = parse_proto(line)
+        if c.op is .Block {
+            let cidr = "${c.addr}/${c.bits}"
+            if c.kind == 6 { b6.push(cidr) } else { b4.push(cidr) }
+        } else if c.op is .FlushOnExit {
+            flush_on_exit = true
+        } else if c.op is .Release {
+            flush_buckets(mut out, fw, mut b4, mut b6, iptables_w)
+            for a in move release_cmds(fw, c.addr, c.kind, c.bits, iptables_w) {
+                out.push(FwBatch { argv: a, stdin: "" })
+            }
+        } else if c.op is .Flush {
+            flush_buckets(mut out, fw, mut b4, mut b6, iptables_w)
+            for a in move flush_cmds(fw, iptables_w) {
+                out.push(FwBatch { argv: a, stdin: "" })
+            }
+        }
+    }
+    flush_buckets(mut out, fw, mut b4, mut b6, iptables_w)
+    BatchPlan { cmds: out, flush_on_exit: flush_on_exit }
+}
+
+// ----- tests -----
+
+test "backend detection" {
+    assert bloodguard.fw.from_config("/usr/local/libexec/sshg-fw-iptables") is .Iptables
+    assert bloodguard.fw.from_config("/usr/local/libexec/sshg-fw-ipset") is .Ipset
+    assert bloodguard.fw.from_config("/usr/local/libexec/sshg-fw-nft-sets") is .Nft
+    assert bloodguard.fw.from_config("/usr/local/libexec/sshg-fw-firewalld") is .Firewalld
+    assert bloodguard.fw.from_config("/usr/local/libexec/sshg-fw-null") is .Null
+    assert bloodguard.fw.from_config("/opt/custom-fw") is .External(_)
+}
+
+test "iptables block commands" {
+    let cmds = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Iptables, "1.2.3.4", 4, 32, true)
+    assert cmds.len() == 1
+    assert cmds[0] == ["iptables", "-w", "-I", "sshguard", "-s", "1.2.3.4/32", "-j", "DROP"]
+    let cmds6 = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Iptables, "2001:db8::1", 6, 128, true)
+    assert cmds6[0][0] == "ip6tables"
+}
+
+test "ipset commands" {
+    let cmds = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Ipset, "1.2.3.4", 4, 32, true)
+    assert cmds[0] == ["ipset", "-quiet", "add", "-exist", "sshguard4", "1.2.3.4/32"]
+    let rel = bloodguard.fw.release_cmds(bloodguard.fw.FwKind.Ipset, "2001:db8::1", 6, 64, true)
+    assert rel[0] == ["ipset", "-quiet", "del", "-exist", "sshguard6", "2001:db8::1/64"]
+}
+
+test "nft commands" {
+    let cmds = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Nft, "1.2.3.4", 4, 32, true)
+    assert cmds.len() == 1
+    assert cmds[0][1] == "add"
+    assert cmds[0][2] == "element"
+    assert cmds[0][3] == "ip"
+}
+
+test "firewalld commands" {
+    let cmds = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Firewalld, "1.2.3.4", 4, 32, true)
+    assert cmds[0] == ["firewall-cmd", "--quiet", "--ipset=sshguard4", "--add-entry=1.2.3.4/32"]
+}
+
+test "null backend generates no commands" {
+    let cmds = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Null, "1.2.3.4", 4, 32, true)
+    assert cmds.len() == 0
+}
+
+test "flush commands" {
+    let cmds = bloodguard.fw.flush_cmds(bloodguard.fw.FwKind.Ipset, true)
+    assert cmds.len() == 2
+}
+
+test "protocol parsing" {
+    let c = bloodguard.fw.parse_proto("block 1.2.3.4 4 32")
+    assert c.op is .Block
+    assert c.addr == "1.2.3.4"
+    assert c.kind == 4
+    assert c.bits == 32
+    let r = bloodguard.fw.parse_proto("release 2001:db8::1 6 64\n")
+    assert r.op is .Release
+    assert r.kind == 6
+    assert bloodguard.fw.parse_proto("flush").op is .Flush
+    assert bloodguard.fw.parse_proto("flushonexit").op is .FlushOnExit
+    assert bloodguard.fw.parse_proto("garbage").op is .Bad
+}
+
+test "protocol emission matches sshguard format" {
+    assert bloodguard.fw.proto_block("1.2.3.4", 4, 32) == "block 1.2.3.4 4 32\n"
+    assert bloodguard.fw.proto_release("::1", 6, 128) == "release ::1 6 128\n"
+    assert bloodguard.fw.proto_flush() == "flush\n"
+    assert bloodguard.fw.proto_flushonexit() == "flushonexit\n"
+}
+
+test "nft block batch coalesces elements and chunks" {
+    let cidrs: Vec<str> = []
+    for i in 0..600u64 {
+        cidrs.push("10.0.${i / 256}.${i % 256}/32")
+    }
+    let batches = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Nft, 4, cidrs, true)
+    assert batches.len() == 2
+    assert batches[0].argv[0] == "nft"
+    assert batches[0].argv[2] == "element"
+    assert batches[0].stdin == ""
+    assert batches[0].argv[6].contains("10.0.0.0/32, 10.0.0.1/32")
+    assert batches[1].argv[6].contains("10.0.2.0/32")
+    let v6 = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Nft, 6, ["2001:db8::1/128"], true)
+    assert v6[0].argv[3] == "ip6"
+    assert v6[0].argv[6] == "{ 2001:db8::1/128 }"
+}
+
+test "iptables block batch uses iptables-restore" {
+    let batches = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Iptables, 4, ["1.2.3.4/32", "5.6.7.8/32"], true)
+    assert batches.len() == 1
+    assert batches[0].argv == ["iptables-restore", "-w", "--noflush"]
+    assert batches[0].stdin == "*filter\n-I sshguard -s 1.2.3.4/32 -j DROP\n-I sshguard -s 5.6.7.8/32 -j DROP\nCOMMIT\n"
+    let v6 = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Iptables, 6, ["::1/128"], false)
+    assert v6[0].argv == ["ip6tables-restore", "--noflush"]
+    assert v6[0].stdin.contains("-I sshguard -s ::1/128 -j DROP")
+}
+
+test "ipset block batch uses restore" {
+    let batches = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Ipset, 4, ["1.2.3.4/32", "5.6.7.8/32"], true)
+    assert batches.len() == 1
+    assert batches[0].argv == ["ipset", "-quiet", "-exist", "restore"]
+    assert batches[0].stdin == "add sshguard4 1.2.3.4/32\nadd sshguard4 5.6.7.8/32\n"
+    let v6 = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Ipset, 6, ["2001:db8::1/128"], true)
+    assert v6[0].stdin == "add sshguard6 2001:db8::1/128\n"
+}
+
+test "backends without batch form return no batches" {
+    assert bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Null, 4, ["1.2.3.4/32"], true).len() == 0
+    assert bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Firewalld, 4, ["1.2.3.4/32"], true).len() == 0
+}
+
+test "batch_plan coalesces blocks per family and keeps release order" {
+    let lines: Vec<str> = [
+        "flushonexit\n",
+        "block 1.2.3.4 4 32\n",
+        "block 5.6.7.8 4 32\n",
+        "block 2001:db8::1 6 128\n",
+        "block 9.9.9.9 4 32\n",
+        "release 1.2.3.4 4 32\n",
+        "flush\n",
+    ]
+    let plan = bloodguard.fw.batch_plan(lines, bloodguard.fw.FwKind.Nft, true)
+    assert plan.flush_on_exit
+    // blocks 4/6/4 coalesced into one ip batch and one ip6 batch, then release, then flush
+    let nft = plan.cmds
+    // ip block batch, ip6 block batch, release, then flush = 2 deletes + 8 init lines
+    assert nft.len() == 13
+    assert nft[0].argv[3] == "ip"
+    assert nft[0].argv[6] == "{ 1.2.3.4/32, 5.6.7.8/32, 9.9.9.9/32 }"
+    assert nft[1].argv[3] == "ip6"
+    assert nft[1].argv[1] == "add"
+    assert nft[1].argv[2] == "element"
+    assert nft[2].argv[1] == "delete"
+    assert nft[2].argv[2] == "element"
+    assert nft[2].argv[3] == "ip"
+    assert nft[3].argv[1] == "delete"
+    assert nft[3].argv[2] == "table"
+    assert nft[5].argv[1] == "add"
+    assert nft[5].argv[2] == "table"
+}
+
+test "batch_plan falls back to per-entry for firewalld" {
+    let lines: Vec<str> = ["block 1.2.3.4 4 32\n", "block 5.6.7.8 4 32\n"]
+    let plan = bloodguard.fw.batch_plan(lines, bloodguard.fw.FwKind.Firewalld, true)
+    assert plan.cmds.len() == 2
+    assert plan.cmds[0].argv == ["firewall-cmd", "--quiet", "--ipset=sshguard4", "--add-entry=1.2.3.4/32"]
+    assert plan.cmds[0].stdin == ""
+}
+
+test "batch_plan single block emits one command" {
+    let lines: Vec<str> = ["block 203.0.113.7 4 32\n"]
+    let plan = bloodguard.fw.batch_plan(lines, bloodguard.fw.FwKind.Iptables, true)
+    assert plan.cmds.len() == 1
+    assert plan.cmds[0].stdin == "*filter\n-I sshguard -s 203.0.113.7/32 -j DROP\nCOMMIT\n"
+}

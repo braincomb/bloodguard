@@ -1,0 +1,7 @@
+Package {
+    name: "bloodguard"
+    version: "0.1.0"
+    entry: "bloodguard.main.main"
+    deps: [Dep { name: "regex", source: .Blood }]
+    ffi: Ffi { symbols: ["getaddrinfo", "freeaddrinfo", "time", "getpwnam", "initgroups", "setresgid", "setresuid"] }
+}

@@ -1,0 +1,293 @@
+// bloodguard configuration: sshguard.conf-compatible file parsing plus
+// command-line options. Port of sshguard.in + sshguard_options.c semantics.
+
+namespace bloodguard.config
+
+pub struct Config {
+    // scoring
+    threshold: u64,
+    block_time: i64,
+    detection_time: i64,
+    block_time_multiplier: f64,
+    ipv4_subnet: u64,
+    ipv6_subnet: u64,
+    mask_subnet_by_subnet: bool,
+    // blacklist: 0 threshold disables
+    blacklist_threshold: u64,
+    blacklist_file: str,
+    // whitelist specs in order of appearance
+    whitelist_args: Vec<str>,
+    whitelist_file: str,
+    // log sources
+    files: Vec<str>,
+    logreader: str,
+    positional_files: Vec<str>,
+    // misc
+    pid_file: str,
+    backend: str,
+    stats_dir: str,
+    sshguard_user: str,
+}
+
+pub fn defaults() -> Config {
+    Config {
+        threshold: 30,
+        block_time: 120,
+        detection_time: 1800,
+        block_time_multiplier: 2.0,
+        ipv4_subnet: 32,
+        ipv6_subnet: 128,
+        mask_subnet_by_subnet: false,
+        blacklist_threshold: 0,
+        blacklist_file: "",
+        whitelist_args: [],
+        whitelist_file: "",
+        files: [],
+        logreader: "",
+        positional_files: [],
+        pid_file: "",
+        backend: "",
+        stats_dir: "",
+        sshguard_user: "",
+    }
+}
+
+/// Strip one layer of matching quotes around a shell value.
+fn unquote(v: str) -> str {
+    if v.len() >= 2 {
+        let c0 = v.byte(0)
+        let c1 = v.byte(v.len() - 1)
+        if (c0 == '"' && c1 == '"') || (c0 == '\'' && c1 == '\'') {
+            let out = ""
+            out.push(v[1..v.len() - 1])
+            return out
+        }
+    }
+    v.clone()
+}
+
+fn trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && (s.byte(start) == ' ' || s.byte(start) == '\t') {
+        start += 1
+    }
+    let end: u64 = s.len()
+    while end > start && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t' || s.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    let out = ""
+    if end > start { out.push(s[start..end]) }
+    out
+}
+
+/// Parse shell-style `KEY=value` config contents into the config.
+/// Handles comments, blank lines, and quoted values. Unknown keys ignored.
+pub fn apply_conf_text(mut cfg: Config, contents: str) {
+    for line in contents.lines() {
+        let t = trim(line.clone())
+        if t.len() == 0 { continue }
+        if t.byte(0) == '#' { continue }
+        if !t.contains("=") { continue }
+        let eq = try { t.find("=")? } catch { NotFound { .. } => 0 }
+        if eq == 0 { continue }
+        let key = ""
+        key.push(t[0..eq])
+        let valraw = ""
+        valraw.push(t[eq + 1..])
+        let val = unquote(trim(valraw))
+        apply_key(mut cfg, key, val)
+    }
+}
+
+fn apply_key(mut cfg: Config, key: str, val: str) {
+    if key == "BACKEND" { cfg.backend = val.clone() }
+    if key == "FILES" {
+        for f in val.split(" ") {
+            if f.len() > 0 { cfg.files.push(f.clone()) }
+        }
+    }
+    if key == "LOGREADER" { cfg.logreader = val.clone() }
+    if key == "THRESHOLD" { cfg.threshold = parse_u64(val, cfg.threshold) }
+    if key == "BLOCK_TIME" { cfg.block_time = parse_i64(val, cfg.block_time) }
+    if key == "BLOCK_TIME_MULTIPLIER" { cfg.block_time_multiplier = parse_f64f(val, cfg.block_time_multiplier) }
+    if key == "DETECTION_TIME" { cfg.detection_time = parse_i64(val, cfg.detection_time) }
+    if key == "IPV6_SUBNET" { cfg.ipv6_subnet = parse_u64(val, cfg.ipv6_subnet) }
+    if key == "IPV4_SUBNET" { cfg.ipv4_subnet = parse_u64(val, cfg.ipv4_subnet) }
+    if key == "MASK_SUBNET_BY" { cfg.mask_subnet_by_subnet = val == "subnet" }
+    if key == "SSHGUARD_USER" { cfg.sshguard_user = val.clone() }
+    if key == "PID_FILE" { cfg.pid_file = val.clone() }
+    if key == "BLACKLIST_FILE" {
+        parse_blacklist_spec(mut cfg, val)
+    }
+    if key == "WHITELIST_FILE" { cfg.whitelist_file = val.clone() }
+    if key == "STATS_DIR" { cfg.stats_dir = val.clone() }
+}
+
+fn parse_u64(s: str, fallback: u64) -> u64 {
+    if bloodguard.scan.scan_uint_at(s, 0) is .Some((e, v)) {
+        if e == s.len() { return v }
+    }
+    fallback
+}
+
+/// Parse a simple non-negative decimal float like "2" or "1.5".
+fn parse_f64(s: str, fallback: u64) -> f64 {
+    parse_f64f(s, fallback.to_f64())
+}
+
+fn parse_f64f(s: str, fallback: f64) -> f64 {
+    if s.len() == 0 { return fallback }
+    let intpart: u64 = 0
+    let fracpart: u64 = 0
+    let fracdigits: u64 = 0
+    let seen_dot = false
+    let digits = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' && !seen_dot {
+            seen_dot = true
+            continue
+        }
+        if c < '0' || c > '9' { return fallback }
+        digits = true
+        if seen_dot {
+            fracpart = fracpart * 10 + (c - '0').to_u64()
+            fracdigits += 1
+        } else {
+            intpart = intpart * 10 + (c - '0').to_u64()
+        }
+    }
+    if !digits { return fallback }
+    let scale = pow10(fracdigits)
+    intpart.to_f64() + fracpart.to_f64() / scale.to_f64()
+}
+
+fn pow10(n: u64) -> u64 {
+    let r: u64 = 1
+    for _i in 0..n {
+        r *= 10
+    }
+    r
+}
+
+fn parse_i64(s: str, fallback: i64) -> i64 {
+    if bloodguard.scan.scan_uint_at(s, 0) is .Some((e, v)) {
+        if e == s.len() { return v.to_i64() }
+    }
+    fallback
+}
+
+/// BLACKLIST_FILE / -b spec: "threshold:path".
+fn parse_blacklist_spec(mut cfg: Config, spec: str) {
+    if !spec.contains(":") { return }
+    let parts = spec.split(":")
+    let thr = parts.get_cloned(0) ?? ""
+    let rest = parts.get_cloned(1) ?? ""
+    if bloodguard.scan.scan_uint_at(thr, 0) is .Some((e, v)) {
+        if e == thr.len() {
+            cfg.blacklist_threshold = v
+            cfg.blacklist_file = rest.clone()
+        }
+    }
+}
+
+pub enum CliResult {
+    Run(Config),
+    Help,
+    Version,
+    Error(str),
+}
+
+/// Parse sshguard-compatible CLI arguments over a base config.
+/// args excludes the program name.
+pub fn apply_cli(mut cfg: Config, args: Vec<str>) -> CliResult {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        if a == "-h" { return CliResult.Help }
+        if a == "-v" { return CliResult.Version }
+        if a == "-a" || a == "-b" || a == "-i" || a == "-l" || a == "-p" || a == "-s" || a == "-w" || a == "-m" {
+            i += 1
+            if i >= args.len() { return CliResult.Error("missing option value") }
+            let v = args.get_cloned(i) ?? ""
+            if a == "-a" { cfg.threshold = parse_u64(v, cfg.threshold) }
+            if a == "-b" { parse_blacklist_spec(mut cfg, v) }
+            if a == "-i" { cfg.pid_file = v.clone() }
+            if a == "-l" { cfg.files.push(v.clone()) }
+            if a == "-p" {
+                let n = parse_i64(v, 0)
+                if n < 1 { return CliResult.Error("pardon time must be at least 1 second") }
+                cfg.block_time = n
+            }
+            if a == "-s" {
+                let n = parse_i64(v, 0)
+                if n < 1 { return CliResult.Error("stale time must be at least 1 second") }
+                cfg.detection_time = n
+            }
+            if a == "-w" { cfg.whitelist_args.push(v.clone()) }
+            if a == "-m" {
+                let n = parse_f64f(v, 0.0)
+                if n < 1.0 { return CliResult.Error("block time multiplier must be at least 1") }
+                cfg.block_time_multiplier = n
+            }
+            i += 1
+            continue
+        }
+        if a.len() > 0 && a.byte(0) == '-' {
+            return CliResult.Error("unknown option")
+        }
+        // positional: log file
+        cfg.positional_files.push(a.clone())
+        i += 1
+    }
+    CliResult.Run(cfg.clone())
+}
+
+// ----- tests -----
+
+test "shell config parsing" {
+    let cfg = bloodguard.config.defaults()
+    bloodguard.config.apply_conf_text(mut cfg, "# comment\nTHRESHOLD=40\nBLOCK_TIME=300\nFILES=\"/var/log/auth.log /var/log/maillog\"\nLOGREADER=\"journalctl -f\"\nBLACKLIST_FILE=90:/var/lib/enemies\nMASK_SUBNET_BY=subnet\nIPV4_SUBNET=24\n")
+    assert cfg.threshold == 40
+    assert cfg.block_time == 300
+    assert cfg.files.len() == 2
+    assert cfg.files[0] == "/var/log/auth.log"
+    assert cfg.logreader == "journalctl -f"
+    assert cfg.blacklist_threshold == 90
+    assert cfg.blacklist_file == "/var/lib/enemies"
+    assert cfg.mask_subnet_by_subnet
+    assert cfg.ipv4_subnet == 24
+}
+
+test "cli overrides" {
+    let cfg = bloodguard.config.defaults()
+    let args: Vec<str> = ["-a", "50", "-p", "600", "-w", "1.2.3.4", "-w", "/etc/friends", "-l", "/var/log/x", "-i", "/run/bg.pid"]
+    let r = bloodguard.config.apply_cli(mut cfg, args)
+    if r is .Run(c) {
+        assert c.threshold == 50
+        assert c.block_time == 600
+        assert c.whitelist_args.len() == 2
+        assert c.files.len() == 1
+        assert c.pid_file == "/run/bg.pid"
+    } else {
+        assert false
+    }
+}
+
+test "positional files" {
+    let cfg = bloodguard.config.defaults()
+    let args: Vec<str> = ["/var/log/auth.log"]
+    let r = bloodguard.config.apply_cli(mut cfg, args)
+    if r is .Run(c) {
+        assert c.positional_files.len() == 1
+    } else {
+        assert false
+    }
+}
+
+test "cli validation" {
+    let cfg = bloodguard.config.defaults()
+    let args: Vec<str> = ["-p", "0"]
+    let r = bloodguard.config.apply_cli(mut cfg, args)
+    assert !(r is .Run(_))
+}

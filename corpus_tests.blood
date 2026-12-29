@@ -1,0 +1,89 @@
+namespace bloodguard.corpus
+
+// Validates the parser against SSHGuard's tests.txt corpus.
+// Corpus format: input line / expected output line / flag (M or X).
+
+fn parse_corpus(text: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let lines = text.split("\n")
+    let state: u64 = 0
+    let input = ""
+    let expected = ""
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln.len() == 0 || ln.starts_with("#") { continue }
+        if state == 0 {
+            input = ln.clone()
+            state = 1
+        } else if state == 1 {
+            expected = ln.clone()
+            state = 2
+        } else {
+            out.push((input.clone(), expected.clone(), ln.clone()))
+            state = 0
+        }
+    }
+    out
+}
+
+test "corpus" {
+    provide { std.sys.Host } {
+    // reference/ is a local, untracked copy of the upstream SSHGuard
+    // sources; run the corpus check only when it is present
+    let have = try { std.sys.Fs.exists("reference/tests.txt")? } catch { _ => false }
+    if !have { return }
+    let text = std.sys.Fs.read_text("reference/tests.txt")?
+    let cases = parse_corpus(text)
+    let _ = dbg(cases.len())
+    let pats = bloodguard.parse.compile_patterns()?
+    let fails: u64 = 0
+    let shown: u64 = 0
+    for i in 0..cases.len() {
+        let (input, expected, flag) = cases.get_cloned(i) ?? ("", "", "")
+        let line = "${input}\n"
+        let got = if bloodguard.parse.parse_line(pats, line) is .Some(a) {
+            bloodguard.parse.format_attack(a)
+        } else {
+            "*"
+        }
+        if got != expected && flag == "M" {
+            fails += 1
+            if shown < 30 {
+                shown += 1
+                dbg("INPUT")
+                dbg(input)
+                dbg("EXPECTED")
+                dbg(expected)
+                dbg("GOT")
+                dbg(got)
+            }
+        }
+    }
+    assert fails == 0
+    }
+}
+
+/// Parser improvements over the original lexer: cases from upstream issues
+/// that the unmodified SSHGuard grammar rejects (kept out of the pristine
+/// reference corpus, which must keep passing verbatim).
+test "upstream issue acceptance cases" {
+    provide { std.sys.Host } {
+        let pats = bloodguard.parse.compile_patterns()?
+        // #9: dot in PROCESSNAME (postfix multi-instance name)
+        let l1 = "Oct 19 19:56:07 longbeach postfix-longbeach.org/smtpd[2309]: warning: unknown[199.19.110.207]: SASL LOGIN authentication failed: UGFzc3dvcmQ6\n"
+        let got1 = if bloodguard.parse.parse_line(pats, l1) is .Some(a) {
+            bloodguard.parse.format_attack(a)
+        } else {
+            "*"
+        }
+        assert got1 == "260 199.19.110.207 4 10"
+        // #5: fractional seconds in a classic syslog timestamp
+        let l2 = "Jun  5 12:34:56.000 myhost sshd[12345]: Failed password for invalid user test from 1.2.3.4 port 5678 ssh2\n"
+        let got2 = if bloodguard.parse.parse_line(pats, l2) is .Some(a) {
+            bloodguard.parse.format_attack(a)
+        } else {
+            "*"
+        }
+        assert got2 == "100 1.2.3.4 4 10"
+    }
+}

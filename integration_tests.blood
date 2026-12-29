@@ -1,0 +1,81 @@
+namespace bloodguard.integration
+
+// End-to-end tests against the built binary. These require `./main` to exist:
+// run `blood build` before `blood test`. Scenarios use the null backend and
+// synthetic log input over stdin or files, so no root or firewall is needed.
+
+fn binary_present() -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists("./main")?
+    } catch {
+        _ => false
+    }
+}
+
+/// Run a shell script, returning its stdout (infallible-ish for tests).
+fn sh(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let res = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output, .. } => return output.stdout.clone()
+        _ => return ""
+    }
+    res.stdout.clone()
+}
+
+fn writeconf(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, body)?
+}
+
+test "ssh bruteforce over stdin blocks at threshold" {
+    provide { std.sys.Host } {
+        if !binary_present() { return }
+        writeconf("/tmp/bgit1.conf", "BACKEND=null\nTHRESHOLD=20\nBLOCK_TIME=60\n")?
+        let out = sh("printf 'Mar  4 12:00:01 h sshd[1]: Failed password for root from 203.0.113.7 port 1 ssh2\\nMar  4 12:00:02 h sshd[1]: Failed password for root from 203.0.113.7 port 1 ssh2\\n' | timeout 6 ./main -c /tmp/bgit1.conf 2>&1")
+        assert out.contains("Attack from \"203.0.113.7\" on service SSH with danger 10.")
+        assert out.contains("Blocking \"203.0.113.7/32\" for 60 secs (2 attacks in 0 secs, after 1 abuses over 0 secs.)")
+        assert out.contains("Exiting.")
+    }
+}
+
+test "whitelisted addresses are never blocked" {
+    provide { std.sys.Host } {
+        if !binary_present() { return }
+        writeconf("/tmp/bgit2.conf", "BACKEND=null\nTHRESHOLD=20\nBLOCK_TIME=60\n")?
+        let out = sh("printf 'Mar  4 12:00:01 h sshd[1]: Failed password for root from 10.4.4.4 port 1 ssh2\\nMar  4 12:00:02 h sshd[1]: Failed password for root from 10.4.4.4 port 1 ssh2\\n' | SSHGUARD_DEBUG=1 timeout 6 ./main -c /tmp/bgit2.conf -w 10.0.0.0/8 2>&1")
+        assert out.contains("not blocking (on whitelist)")
+        assert !out.contains("Blocking")
+    }
+}
+
+test "ipv6 attackers parse and block" {
+    provide { std.sys.Host } {
+        if !binary_present() { return }
+        writeconf("/tmp/bgit3.conf", "BACKEND=null\nTHRESHOLD=20\nBLOCK_TIME=60\n")?
+        let out = sh("printf 'Mar  4 12:00:01 h sshd[1]: Failed password for root from 2001:db8::beef port 1 ssh2\\nMar  4 12:00:02 h sshd[1]: Failed password for root from 2001:db8::beef port 1 ssh2\\n' | timeout 6 ./main -c /tmp/bgit3.conf 2>&1")
+        assert out.contains("Blocking \"2001:db8::beef/128\" for 60 secs")
+    }
+}
+
+test "non-attack noise is ignored" {
+    provide { std.sys.Host } {
+        if !binary_present() { return }
+        writeconf("/tmp/bgit4.conf", "BACKEND=null\nTHRESHOLD=20\nBLOCK_TIME=60\n")?
+        let out = sh("printf 'Mar  4 12:00:01 h sshd[1]: Accepted password for root from 203.0.113.7 port 1 ssh2\\nMar  4 12:00:02 h cron[1]: some noise\\n' | timeout 6 ./main -c /tmp/bgit4.conf 2>&1")
+        assert !out.contains("Attack")
+        assert !out.contains("Blocking")
+    }
+}
+
+test "help and version exit immediately" {
+    provide { std.sys.Host } {
+        if !binary_present() { return }
+        let out = sh("timeout 4 ./main -h </dev/null 2>&1")
+        assert out.contains("Usage: bloodguard")
+        let out2 = sh("timeout 4 ./main -v </dev/null 2>&1")
+        assert out2.contains("bloodguard")
+    }
+}

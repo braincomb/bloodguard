@@ -1,0 +1,252 @@
+# bloodguard
+
+A Linux-only rewrite of [SSHGuard](https://sshguard.net) in the
+[Blood](https://github.com/anomalyco/blood) programming language.
+
+bloodguard protects hosts from brute-force attacks against SSH and other
+network services. It reads log files as they are written, recognizes attack
+messages for ~28 services, scores attackers by dangerousness, and blocks
+repeat offenders with the host firewall — iptables, ipset, nftables, or
+firewalld. Blocks expire exactly at their pardon time (no polling);
+repeat offenders are blocked for progressively longer, and the worst ones can
+be blacklisted permanently.
+
+## Why a rewrite
+
+This project is a faithful port of SSHGuard 2.x behavior, written to explore
+Blood as a systems language: linear types for process/channel lifecycle,
+structured concurrency for the log-source pumps, and libc FFI for DNS
+resolution and signal-driven shutdown. The parser is validated line-by-line
+against SSHGuard's own 219-case test corpus (`reference/tests.txt` — a local,
+untracked copy of the upstream sources; the test skips when it is absent), and log
+messages, timing semantics, and escalation behavior match the original.
+
+## Building
+
+Requires the Blood toolchain (tested with v0.0.26) and Clang 16+.
+
+```
+blood build     # produces ./main
+blood test      # unit + corpus + end-to-end integration tests
+blood check     # type/effect checking
+blood lint      # lints
+```
+
+## Usage
+
+```
+bloodguard [-v] [-h] [-c CONFIG]
+           [-a BLACKLIST-THRESHOLD] [-b BLACKLIST-FILE]
+           [-m BLOCK_TIME_MULTIPLIER] [-i PID-FILE] [-p BLOCK_TIME]
+           [-s DETECTION_TIME] [-w IP-ADDRESS | WHITELIST-FILE]
+           [-l LOG-FILE] [FILES...]
+```
+
+With no file arguments, bloodguard reads log lines from stdin (filter mode):
+
+```
+tail -f /var/log/auth.log | sudo ./main -c /etc/sshguard.conf
+```
+
+With file arguments (or `FILES` in the config), it runs `tail -F -n 0` on
+them and follows rotations:
+
+```
+sudo ./main -c /etc/sshguard.conf /var/log/auth.log /var/log/nginx/access.log
+```
+
+Log lines can also come from any command via `LOGREADER` in the config (for
+example `journalctl -fb -p info -n1`), exactly like the original.
+
+### Configuration
+
+Reads an sshguard.conf-compatible file (`/etc/sshguard.conf` by default,
+override with `-c`). All keys from the original are honored:
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `THRESHOLD` | danger score that triggers a block | 30 |
+| `BLOCK_TIME` | seconds a first-time offender stays blocked | 120 |
+| `BLOCK_TIME_MULTIPLIER` | float escalation factor per repeat offense | 2.0 |
+| `DETECTION_TIME` | seconds before unconfirmed attackers are forgotten | 1800 |
+| `IPV4_SUBNET` / `IPV6_SUBNET` | CIDR size of firewall blocks | 32 / 128 |
+| `MASK_SUBNET_BY` | `subnet` aggregates attackers sharing a subnet | off |
+| `BLACKLIST_FILE` | `threshold:path`; permanent blocks past threshold danger | off |
+| `WHITELIST_FILE` | file of addresses/CIDRs/hostnames never to block | — |
+| `FILES` | log files to tail | — |
+| `LOGREADER` | shell command producing log lines | — |
+| `BACKEND` | firewall backend path or name | — |
+| `PID_FILE` | pid file path | — |
+| `STATS_DIR` | directory for Prometheus metrics | — |
+| `SSHGUARD_USER` | drop privileges to this user after setup | — |
+
+Command-line flags (`-a -b -i -l -m -p -s -w -N -n -S`) match sshguard's and
+override config values. `-w` may be repeated; values starting with `/` or `.`
+are treated as whitelist files, anything else as a literal address, CIDR, or
+hostname. Hostnames in whitelists are resolved with `getaddrinfo` at startup,
+and every resolved address is whitelisted.
+
+Environment variables: `SSHGUARD_DEBUG` (verbose logging),
+`SSHGUARD_STATS_DIR` (same as `STATS_DIR`), `SSHGUARD_USER` (privilege
+dropping, see below).
+
+### Firewall backends
+
+Set with `BACKEND` in the config. Linux backends from the original are
+supported:
+
+* `iptables` / `ip6tables` — inserts jumps into the `sshguard` chain
+* `ipset` — `sshguard4`/`sshguard6` hash:net sets
+* `nft` (nftables) — `inet sshguard` table with a concatenated set
+* `firewalld` — permanent ipsets plus rich rules
+* `null` — logs only; useful for testing
+
+Internally, bloodguard speaks the original's firewall protocol — text lines
+of `block <addr> <family> <subnet>` / `release ...` / `flush` /
+`flushonexit` — into a dedicated backend writer task. For the builtin
+backends above the writer acts as the backend: it initializes the firewall
+at startup (the original's `fw_init`), translates each line into the
+equivalent iptables/ipset/nft/firewall-cmd invocation, and flushes all
+blocks when the daemon exits — even on crash-adjacent shutdown paths —
+matching the original's `flushonexit` EXIT trap. Setting up the `sshguard`
+chain and jump rule itself remains the service manager's job, exactly like
+the original's systemd unit.
+
+Any other executable path is treated as an **external backend**: it is
+spawned as a persistent coprocess and receives the protocol lines verbatim
+on stdin, closing stdin at shutdown so the script's own exit trap can clean
+up — precisely the contract of the original's `sshg-fw-*` shell backends, so
+custom backends written for SSHGuard work unmodified. Non-Linux firewalls
+(pf, ipfw, ipfilter) are out of scope by design.
+
+### Privilege dropping (sandboxing)
+
+When `SSHGUARD_USER` is set (environment, or the config key), bloodguard
+spawns every privileged child first — log-source pumps and the firewall
+helper/backend — then drops root privileges in the monitor process via
+`initgroups` + `setresgid` + `setresuid`, mirroring the original's
+`droproot()`. Firewall commands for the builtin backends are then written as
+shell lines to the privileged helper process spawned before the drop, so
+firewall manipulation keeps working while the parser and scoring engine run
+unprivileged. External backends are coprocesses spawned before the drop and
+are unaffected by it. A failed drop (unknown user) is logged and non-fatal,
+like the original.
+
+### Behavior details (matching the original)
+
+* attackers are scored per service-specific danger; blocking at `THRESHOLD`
+* first block lasts `BLOCK_TIME` seconds; repeat offenders multiply it by
+  `BLOCK_TIME_MULTIPLIER` per previous offense (float, truncated per step)
+* attacks are forgotten if no repeat within `DETECTION_TIME` seconds
+* a block is released at the exact second its pardon time elapses (the
+  original checks on a randomized sleep of `1 + rand % (1 + BLOCK_TIME/2)`
+  seconds, delaying release by up to that much — see Improvements below)
+* blacklisted entries are written as `time|service|kind|address` lines and
+  re-blocked at startup while the file persists
+* `127.0.0.0/8` and `::1` are always whitelisted
+* hostnames (with at least one dot) in attacker positions are resolved;
+  unresolvable attackers are ignored
+* signals `SIGHUP`/`SIGINT`/`SIGTERM` shut down cleanly: source processes are
+  reaped, the firewall is flushed, and the pid file is removed
+* when `STATS_DIR` is set, `sshguard_parser.prom` is rewritten every minute
+  with `sshguard_logs_read_total`, `sshguard_attacks_total`, and
+  `sshguard_danger_total`
+
+### Improvements over the original
+
+The rewrite keeps SSHGuard's observable behavior (log messages, protocol,
+scoring, blacklist format) but fixes known upstream problems:
+
+* **Precise, event-driven unblocking** (upstream issue #32). The original's
+  unblock thread wakes on a randomized sleep (`1 + rand % (1 + BLOCK_TIME/2)`)
+  and scans the block list — with `BLOCK_TIME=120` a block can stay active
+  up to ~60 s past its pardon time, and the thread wakes even when nothing is
+  blocked. bloodguard computes the earliest finite expiry and sleeps until
+  exactly that second: unblocks land on time, and an idle daemon makes zero
+  wakeups (verified: 0 CPU ticks and 0 context switches over 10 s idle;
+  a `BLOCK_TIME=5` block releases at 6.000 s — the strict-`>` optimum).
+  Signals arrive through a signalfd watcher task that wakes the loop
+  immediately (SIGTERM handled in ~10 ms while idle).
+* **Batched blacklist loading** (upstream issue #18: a 38k-entry blacklist
+  took >10 minutes on nftables because every entry spawned one `nft`
+  process). Protocol lines are drained in batches and coalesced per address
+  family: nftables uses one `nft add element ... { a, b, c }` per 512
+  entries, iptables uses `iptables-restore --noflush` with all `-I` lines,
+  and ipset uses `ipset -exist restore` — 5000 blacklist entries now load in
+  28 nft invocations (and the same batching works through the privilege-drop
+  helper). firewalld keeps per-entry `firewall-cmd` calls (it has no stdin
+  batch loader); external backends receive the unchanged text protocol.
+* **Fractional seconds in syslog timestamps** (upstream issue #5):
+  `Jun  5 12:34:56.000 host ...` (`SECONDFRAC` like ISO timestamps) now
+  parses, so syslog-ng `frac_digits(3)` and rsyslog high-precision logs work.
+* **Dots in process names** (upstream issue #9): `postfix-longbeach.org/smtpd`
+  style names parse; the original lexer rejects them.
+* **nftables flush recreates tables** — the original's `fw_flush` deletes and
+  re-initializes the tables; bloodguard now does the same (it previously
+  only deleted them).
+* **Memory safety and lifecycle guarantees by construction**: no manual
+  allocator (upstream had an IPv6 token memory leak, issue #20), channels,
+  sinks, child processes, and tasks are linear values the compiler forces
+  to be consumed; all firewall argv is built as arrays with no shell
+  interpolation (the privileged helper shell single-quotes every argument).
+* **Single self-contained binary**: no wrapper script, no separate parser /
+  blocker / backend processes for the builtin backends, no shell-script
+  dependency; the firewall backend runs as a writer task in-process and
+  talks to the helper/backend coprocess only in sandboxed/external mode.
+
+Known upstream requests not implemented: JSON structured log input (#33),
+whitelist reload without restart (#17 — `SIGHUP` still terminates, matching
+the original), OpenSMTPD session-id tracking for modern logs (#24, upstream
+PR), the TCP-wrappers refusal signature (#1), and the hosts.allow backend
+(#30, added upstream after 2.4.3).
+
+### Attack recognition
+
+SSH (incl. OpenSSH pre-auth banner forms), Dropbear, SSHGuard self-protection,
+BIND, UW-IMAP, Dovecot, Cyrus IMAP, CuciPop, exim, Sendmail, Postfix (incl.
+postscreen), OpenSMTPD, Courier, FreeBSD ftpd, ProFTPD, Pure-FTPd, vsftpd,
+Cockpit, Common Log Format web probes and CMS login brute-force (WordPress,
+Joomla, Drupal etc.), pfSense, OpenVPN (incl. port-share), Gitea, MySQL,
+MSSQL, and Proxmox VE. All 219 cases of the original parser test corpus pass
+verbatim.
+
+## Architecture
+
+Single-process pipeline, structured concurrency:
+
+```
+stdin / tail -F / LOGREADER shell command
+        │  (pump tasks → LoopMsg.Line → channel)
+        ▼
+   parse (regex-driven service matchers)
+        ▼
+   attackdb scoring (limbo → hell + offenders ledger)
+        │  (fw protocol lines → channel)
+        ▼
+   backend writer task ── builtin: batched iptables/ipset/nft/firewalld cmds
+                      └── external: verbatim lines to coprocess stdin
+   ▲
+signalfd watcher task ── LoopMsg.Signal → channel
+event loop sleeps until: next log line | signal | earliest block expiry |
+                        next metrics flush (no periodic polling)
+```
+
+* `ipaddr.blood` — IPv4/IPv6 parsing, scanning, formatting, CIDR masking
+* `scan.blood` — syslog banner stripping and flex-style token scanners
+* `parse.blood` — the attack grammar, corpus-validated
+* `attackdb.blood` — the scoring engine (limbo/hell/offenders model)
+* `whitelist.blood` — whitelist matching
+* `config.blood` — sshguard.conf + CLI parsing
+* `fw.blood` — firewall command generation per backend
+* `logsrc.blood` — log-source selection and line splitting
+* `dns.blood` — libc `getaddrinfo` via FFI
+* `main.blood` — wiring: source pumps, event loop (deadline-driven wakeups,
+  LoopMsg channel, signal watcher), fw writer (batch planner execution),
+  pidfile, metrics
+* `sandbox.blood` — privilege dropping (`SSHGUARD_USER`) via libc FFI
+
+## License
+
+SSHGuard is licensed under the ISC license; this rewrite inherits no original
+code but reproduces its behavior. See the original project for its license
+terms.

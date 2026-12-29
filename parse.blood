@@ -1,0 +1,1241 @@
+// Attack parser: a faithful port of SSHGuard's attack_scanner.l/attack_parser.y
+// Service codes match src/common/attack.h.
+
+namespace bloodguard.parse
+
+pub const SVC_SSH: u64 = 100
+pub const SVC_DROPBEAR: u64 = 101
+pub const SVC_SSHGUARD: u64 = 110
+pub const SVC_BIND: u64 = 120
+pub const SVC_UWIMAP: u64 = 200
+pub const SVC_DOVECOT: u64 = 210
+pub const SVC_CYRUSIMAP: u64 = 220
+pub const SVC_CUCIPOP: u64 = 230
+pub const SVC_EXIM: u64 = 240
+pub const SVC_SENDMAIL: u64 = 250
+pub const SVC_POSTFIX: u64 = 260
+pub const SVC_OPENSMTPD: u64 = 270
+pub const SVC_COURIER: u64 = 280
+pub const SVC_FREEBSDFTPD: u64 = 300
+pub const SVC_PROFTPD: u64 = 310
+pub const SVC_PUREFTPD: u64 = 320
+pub const SVC_VSFTPD: u64 = 330
+pub const SVC_COCKPIT: u64 = 340
+pub const SVC_CLF_UNAUTH: u64 = 350
+pub const SVC_CLF_PROBES: u64 = 360
+pub const SVC_CLF_LOGIN_URL: u64 = 370
+pub const SVC_PFSENSE: u64 = 380
+pub const SVC_OPENVPN: u64 = 400
+pub const SVC_OPENVPN_PS: u64 = 410
+pub const SVC_GITEA: u64 = 500
+pub const SVC_MSSQL: u64 = 600
+pub const SVC_MYSQL: u64 = 601
+pub const SVC_PROXMOXVE: u64 = 700
+
+@derive(std.Eq)
+pub struct Attack {
+    service: u64,
+    addr: str,
+    kind: u64,
+    danger: u64,
+}
+
+/// Compiled patterns for all service matchers (compile once, reuse).
+pub struct Patterns {
+    ssh_invaluser_disc: regex.Matcher,
+    ssh_invaluser_failed: regex.Matcher,
+    ssh_notallowed_user: regex.Matcher,
+    ssh_notallowed_root: regex.Matcher,
+    ssh_notallowed_solaris: regex.Matcher,
+    ssh_maxauth: regex.Matcher,
+    ssh_addr_suff: regex.Matcher,
+    ssh_addr_suff_chguser: regex.Matcher,
+    ssh_loginerr: regex.Matcher,
+    ssh_loginerr_pam: regex.Matcher,
+    ssh_via: regex.Matcher,
+    ssh_noidentif: regex.Matcher,
+    ssh_disconnect: regex.Matcher,
+    ssh_connclosed: regex.Matcher,
+    ssh_preauth_suff: regex.Matcher,
+    ssh_badproto: regex.Matcher,
+    ssh_badproto_suff: regex.Matcher,
+    ssh_invfmt_pref: regex.Matcher,
+    ssh_invfmt_suff: regex.Matcher,
+    ssh_badkex_pref: regex.Matcher,
+    ssh_badkex_suff: regex.Matcher,
+    ssh_timeout1: regex.Matcher,
+    ssh_timeout2: regex.Matcher,
+    ssh_timeout_suff1: regex.Matcher,
+    ssh_timeout_suff2: regex.Matcher,
+    dropbear_badpass: regex.Matcher,
+    dropbear_baduser: regex.Matcher,
+    dropbear_exit: regex.Matcher,
+    sshguard_attack_pref: regex.Matcher,
+    sshguard_attack_suff: regex.Matcher,
+    sshguard_block_pref: regex.Matcher,
+    sshguard_block_suff: regex.Matcher,
+    bind_pref: regex.Matcher,
+    bind_suff: regex.Matcher,
+    dovecot_pref: regex.Matcher,
+    dovecot_suff: regex.Matcher,
+    dovecot_pam: regex.Matcher,
+    uwimap_pref: regex.Matcher,
+    cyrus_pref: regex.Matcher,
+    cyrus_suff: regex.Matcher,
+    cucipop_pref: regex.Matcher,
+    exim_auth_pref: regex.Matcher,
+    exim_login_pref: regex.Matcher,
+    sendmail_relay_pref: regex.Matcher,
+    sendmail_auth_pref: regex.Matcher,
+    postfix_sasl_pref: regex.Matcher,
+    postfix_sasl_suff: regex.Matcher,
+    postfix_noauth_pref: regex.Matcher,
+    postfix_greylist_pref: regex.Matcher,
+    postfix_nonsmtp_pref: regex.Matcher,
+    postscreen_pref: regex.Matcher,
+    freebsdftpd_pref: regex.Matcher,
+    freebsdftpd_suff: regex.Matcher,
+    proftpd_suff: regex.Matcher,
+    proftpd_suff2: regex.Matcher,
+    pureftpd_pref: regex.Matcher,
+    pureftpd_suff: regex.Matcher,
+    vsftpd_pref: regex.Matcher,
+    cockpit_pref: regex.Matcher,
+    opensmtpd_pref: regex.Matcher,
+    opensmtpd_suff_auth: regex.Matcher,
+    opensmtpd_suff_cmd: regex.Matcher,
+    courier_pref: regex.Matcher,
+    openvpn_suff: regex.Matcher,
+    gitea_pref: regex.Matcher,
+    pfsense_pref: regex.Matcher,
+    openvpnps_pref: regex.Matcher,
+    openvpnps_suff: regex.Matcher,
+    mssql_pref1: regex.Matcher,
+    mssql_pref2: regex.Matcher,
+    mssql_pref3: regex.Matcher,
+    mssql_pref4: regex.Matcher,
+    mysql_pref: regex.Matcher,
+    mysql_denied_pref: regex.Matcher,
+    proxmox_pref: regex.Matcher,
+    proxmox_suff: regex.Matcher,
+    clf_timestamp: regex.Matcher,
+    color_code: regex.Matcher,
+}
+
+fn compile(p: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(p, regex.CompileOptions { longest: true })?
+}
+
+pub fn compile_patterns() -> Patterns fails { regex.Refused } {
+    Patterns {
+        ssh_invaluser_disc: compile(r#"Disconnecting [Ii]nvalid user [^ ]+ "#)?,
+        ssh_invaluser_failed: compile(r#"(Failed password for )?[Ii]nvalid user .+ from "#)?,
+        ssh_notallowed_user: compile(r#"User .+ from "#)?,
+        ssh_notallowed_root: compile(r#"ROOT LOGIN REFUSED FROM "#)?,
+        ssh_notallowed_solaris: compile(r#"Failed none for <invalid username> from "#)?,
+        ssh_maxauth: compile(r#"(error: )?maximum authentication attempts exceeded for.*from"#)?,
+        ssh_addr_suff: compile(r#"port [0-9]+( ssh.)?( \[preauth\])?(: (?i:RSA|DSA|ECDSA|ED25519) (?i:(MD5|SHA256)((:[a-f0-9]{2}){16}|:[0-9a-z+/]{43})))?"#)?,
+        ssh_addr_suff_chguser: compile(r#"port [0-9]+: Change of username or service not allowed.*( \[preauth\])?"#)?,
+        ssh_loginerr: compile(r#"Failed [^ ]+ for [^ ]+ from "#)?,
+        ssh_loginerr_pam: compile(r#"error: PAM: ((?i:authentication (error|failure))|unknown user) for (illegal user )?.+ from "#)?,
+        ssh_via: compile(r#"via .*"#)?,
+        ssh_noidentif: compile(r#"Did not receive identification string from "#)?,
+        ssh_disconnect: compile(r#"Disconnected from ((invalid|authenticating) user [^ ]+ )?"#)?,
+        ssh_connclosed: compile(r#"Connection (closed|reset) by ((invalid|authenticating) user [^ ]+ )?"#)?,
+        ssh_preauth_suff: compile(r#"[: ].*\[preauth\]"#)?,
+        ssh_badproto: compile(r#"Bad protocol version identification.* from "#)?,
+        ssh_badproto_suff: compile(r#"[ 
+].*"#)?,
+        ssh_invfmt_pref: compile(r#"banner exchange: Connection from "#)?,
+        ssh_invfmt_suff: compile(r#"( port .*)?[: ]invalid format"#)?,
+        ssh_badkex_pref: compile(r#"(fatal: )?Unable to negotiate with "#)?,
+        ssh_badkex_suff: compile(r#"( port .*)?[: ].*no matching .* found.*"#)?,
+        ssh_timeout1: compile(r#"Timeout before authentication for connection from"#)?,
+        ssh_timeout2: compile(r#"drop connection #0 from \["#)?,
+        ssh_timeout_suff1: compile(r#"to \S+, pid = [0-9]+"#)?,
+        ssh_timeout_suff2: compile(r#"\]:[0-9]+ on \[.*\]:[0-9]+ penalty: .*"#)?,
+        dropbear_badpass: compile(r#"[Bb]ad (PAM )?password attempt for [^ ]+ from "#)?,
+        dropbear_baduser: compile(r#"[Ll]ogin attempt for nonexistent user from"#)?,
+        dropbear_exit: compile(r#"[Ee]xit before auth from <"#)?,
+        sshguard_attack_pref: compile(r#"Attack from ""#)?,
+        sshguard_attack_suff: compile(r#"" on service [0-9]+ with danger [0-9]+\."#)?,
+        sshguard_block_pref: compile(r#"Blocking ""#)?,
+        sshguard_block_suff: compile(r#"/[0-9]+" for [0-9]+ secs \([0-9]+ attacks in [0-9]+ secs,.+"#)?,
+        bind_pref: compile(r#"client @[a-zA-Z0-9][-_a-zA-Z0-9]* "#)?,
+        bind_suff: compile(r#"#.*query.*denied.*"#)?,
+        dovecot_pref: compile(r#"(\(libdovecot\.[0-9.]+\.dylib\) )?(imap|pop3|submission)-login: (Info: )?(Aborted login|Disconnected|Login aborted).* \(auth failed, [0-9]+ attempts.*\): .+ rip="#)?,
+        dovecot_suff: compile(r#", lip=.+"#)?,
+        dovecot_pam: compile(r#"pam_unix\(dovecot:auth\): ?authentication failure; logname= uid=0 euid=0 tty=.* ruser=.* rhost="#)?,
+        uwimap_pref: compile(r#"Login failed user=[^ ]+ auth=[^ ]* host=[^ ]+ "#)?,
+        cyrus_pref: compile(r#"badlogin: [^\[]*\["#)?,
+        cyrus_suff: compile(r#"\] .*SASL.*fail.*"#)?,
+        cucipop_pref: compile(r#"authentication failure [^0-9]+"#)?,
+        exim_auth_pref: compile(r#"([a-zA-Z0-9][-_a-zA-Z0-9]+ )?authenticator failed for .+ \["#)?,
+        exim_login_pref: compile(r#"SMTP protocol error in "AUTH LOGIN" H=(([-a-zA-Z0-9]+\.)+[-a-zA-Z0-9]+ )?\(.*\) \["#)?,
+        sendmail_relay_pref: compile(r#"Relaying denied\. IP name lookup failed \["#)?,
+        sendmail_auth_pref: compile(r#"[A-Za-z0-9]+: AUTH failure \([A-Za-z0-9-]+\): .+relay=.*\["#)?,
+        postfix_sasl_pref: compile(r#"warning: unknown\["#)?,
+        postfix_sasl_suff: compile(r#": SASL [-A-Z0-9]+ authentication fail.*"#)?,
+        postfix_noauth_pref: compile(r#"lost connection after (AUTH|CONNECT) from .*\["#)?,
+        postfix_greylist_pref: compile(r#"action=greylist.*client_address="#)?,
+        postfix_nonsmtp_pref: compile(r#"warning: non-SMTP command from unknown\["#)?,
+        postscreen_pref: compile(r#"(PREGREET|DNSBL|HANGUP).*\["#)?,
+        freebsdftpd_pref: compile(r#"FTP LOGIN FAILED FROM "#)?,
+        freebsdftpd_suff: compile(r#", .+"#)?,
+        proftpd_suff: compile(r#"\]\).* no such user (found )?.+"#)?,
+        proftpd_suff2: compile(r#"\]\) - USER [a-zA-Z0-9][-_a-zA-Z0-9]+ \(Login failed\): .*"#)?,
+        pureftpd_pref: compile(r#"(pure-ftpd: )?\((\?|[-a-zA-Z0-9]+)@"#)?,
+        pureftpd_suff: compile(r#"\) \[WARNING\] Authentication failed for user .+"#)?,
+        vsftpd_pref: compile(r#".+FAIL LOGIN: Client ""#)?,
+        cockpit_pref: compile(r#"pam_unix\(cockpit:auth\): ?authentication failure; logname= uid=0 euid=0 tty= ruser= rhost="#)?,
+        opensmtpd_pref: compile(r#"[a-z0-9]+ smtp event=failed-command address="#)?,
+        opensmtpd_suff_auth: compile(r#"host=([-a-zA-Z0-9]+\.)+[-a-zA-Z0-9]+ command="AUTH .+" result="535 Authentication failed""#)?,
+        opensmtpd_suff_cmd: compile(r#"host=([-a-zA-Z0-9]+\.)+[-a-zA-Z0-9]+ command=".+" result="503 5\.5\.1 Invalid command: Command not supported""#)?,
+        courier_pref: compile(r#"LOGIN FAILED, (user|method)=[^ ,]+, ip="#)?,
+        openvpn_suff: compile(r#":[0-9]+ TLS Error: TLS handshake failed"#)?,
+        gitea_pref: compile(r#"([12][0-9]{3}/[01][0-9]/[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?([a-zA-Z0-9:()/.]* )?(\[[A-Z]\] )?(\[[0-9a-f]*\] )?Failed authentication attempt for .* from "#)?,
+        pfsense_pref: compile(r#"/[^ ]+: webConfigurator authentication error for user '.+' from: "#)?,
+        openvpnps_pref: compile(r#"[12][0-9]{3}-[01][0-9]-[0-9]{1,2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:?[0-9]{2} \[stdout#info\] \[OVPN [0-9]+\] OUT: '(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{1,2} [0-9:]{8} [12][0-9]{3} "#)?,
+        openvpnps_suff: compile(r#":[0-9]+ SIGTERM\[soft,port-share-redirect\] received, client-instance exiting'"#)?,
+        mssql_pref1: compile(r#"Login failed for user '[a-zA-Z0-9][-_a-zA-Z0-9]+'\. Reason: Password did not match that for the login provided\. \[CLIENT: "#)?,
+        mssql_pref2: compile(r#"Login failed for user '[a-zA-Z0-9][-_a-zA-Z0-9]+'\. Reason: Could not find a login matching the name provided\. \[CLIENT: "#)?,
+        mssql_pref3: compile(r#"Login failed\. The login is from an untrusted domain and cannot be used with Integrated authentication\. \[CLIENT: "#)?,
+        mssql_pref4: compile(r#"Length specified in network packet payload did not match number of bytes read; the connection has been closed\. Please contact the vendor of the client library\. \[CLIENT: "#)?,
+        mysql_pref: compile(r#"\[[a-zA-Z0-9][-_a-zA-Z0-9]+\] \[MY-[0-9]+\] \[[a-zA-Z0-9][-_a-zA-Z0-9]+\]"#)?,
+        mysql_denied_pref: compile(r#"Access denied for user '.*'@'"#)?,
+        proxmox_pref: compile(r#"authentication failure; rhost="#)?,
+        proxmox_suff: compile(r#" +user=.+ +msg=.+"#)?,
+        clf_timestamp: compile(r#"\[[0-9]{1,2}/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/[12][0-9]{3}:[0-9]{2}:[0-9]{2}:[0-9]{2} (Z|[+-][0-9]{2}(:?[0-9]{2})?)\]"#)?,
+        color_code: compile(r#"\x1b\[[0-9;]+m"#)?,
+    }
+}
+
+/// Anchored longest match of `m` in `s` starting exactly at `pos`.
+/// Returns the end position of the match.
+fn re_at(m: regex.Matcher, s: str, pos: u64) -> Option<u64> {
+    if pos > s.len() { return .None }
+    if regex.find_at(m, s, pos) is .Some(span) {
+        if span.lo == pos { return .Some(span.hi) }
+    }
+    .None
+}
+
+/// Scan an address at pos (after skipping blanks), returning
+/// (end, text, kind).
+fn addr_at(s: str, pos: u64) -> Option<(u64, str, u64)> {
+    let p = bloodguard.scan.skip_blanks(s, pos)
+    bloodguard.scan.scan_addr_at(s, p)
+}
+
+/// True when the remainder from `pos` is blank-only or a repetition suffix.
+fn at_eol(s: str, pos: u64) -> bool {
+    let p = bloodguard.scan.skip_blanks(s, pos)
+    if p >= s.len() { return true }
+    // REPETITIONS: ": "[0-9]+" Time(s)"
+    if s.byte(p) == ':' {
+        let q = p + 1
+        if q < s.len() && s.byte(q) == ' ' { q += 1 }
+        if bloodguard.scan.scan_uint_at(s, q) is .Some((r, _v)) {
+            let rest = bloodguard.scan.skip_blanks(s, r)
+            if s.len() >= rest + 8 && s[rest..rest + 8] == " Time(s)" {
+                let e = bloodguard.scan.skip_blanks(s, rest + 8)
+                return e >= s.len()
+            }
+        }
+    }
+    false
+}
+
+fn mk(service: u64, move addr: str, kind: u64, danger: u64) -> Attack {
+    Attack { service, addr, kind, danger }
+}
+
+/// Try to match a complete pattern: pref regex at 0, then addr, then
+/// optional/required suffix regex. `suff_required` controls whether the
+/// suffix must match. Trailing content must reach end-of-line.
+fn rule_pref_addr_suff(
+    pref: regex.Matcher,
+    s: str,
+    suff: regex.Matcher,
+    suff_required: bool,
+    skip_space_before_suff: bool,
+) -> Option<(str, u64)> {
+    if re_at(pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            let sp = if skip_space_before_suff { bloodguard.scan.skip_blanks(s, p2) } else { p2 }
+            if re_at(suff, s, sp) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind)) }
+            }
+            if !suff_required {
+                if at_eol(s, p2) { return .Some((atext, akind)) }
+            }
+        }
+    }
+    .None
+}
+
+fn resolve_if_host(move addr: str, kind: u64, resolve: fn(str) -> Option<(str, u64)>) -> Option<(str, u64)> {
+    if kind == 0 {
+        resolve(addr)
+    } else {
+        .Some((addr, kind))
+    }
+}
+
+// ----- SSH (100) -----
+
+fn match_ssh(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    // ssh_illegaluser: SSH_INVALUSERPREF addr [SSH_ADDR_SUFF]
+    for i in 0..2u64 {
+        let pref = if i == 0 { p.ssh_invaluser_disc } else { p.ssh_invaluser_failed }
+        if re_at(pref, s, 0) is .Some(p1) {
+            if addr_at(s, p1) is .Some((p2, atext, akind)) {
+                let sp = bloodguard.scan.skip_blanks(s, p2)
+                if re_at(p.ssh_addr_suff, s, sp) is .Some(p3) {
+                    if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+                }
+                if re_at(p.ssh_addr_suff_chguser, s, sp) is .Some(p3) {
+                    if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+                }
+                if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    // SSH_NOTALLOWEDPREF addr SSH_NOTALLOWEDSUFF
+    for i in 0..3u64 {
+        let pref = if i == 0 {
+            p.ssh_notallowed_user
+        } else if i == 1 {
+            p.ssh_notallowed_root
+        } else {
+            p.ssh_notallowed_solaris
+        }
+        if re_at(pref, s, 0) is .Some(p1) {
+            if addr_at(s, p1) is .Some((p2, atext, akind)) {
+                // suffix: " not allowed because ".+  or  " port ".+
+                if s.len() > p2 + 21 && s[p2..p2 + 21] == " not allowed because " {
+                    if s.len() > p2 + 21 {
+                        return .Some((atext, akind, 10))
+                    }
+                }
+                if s.len() > p2 + 6 && s[p2..p2 + 6] == " port " {
+                    if s.len() > p2 + 6 {
+                        return .Some((atext, akind, 10))
+                    }
+                }
+            }
+        }
+    }
+    // ssh_authfail: SSH_LOGINERR_PREF addr SSH_ADDR_SUFF
+    if re_at(p.ssh_loginerr, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            let sp = bloodguard.scan.skip_blanks(s, p2)
+            if re_at(p.ssh_addr_suff, s, sp) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    // SSH_LOGINERR_PAM addr [SSH_VIA]
+    if re_at(p.ssh_loginerr_pam, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+            let sp = bloodguard.scan.skip_blanks(s, p2)
+            if re_at(p.ssh_via, s, sp) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    // SSH_MAXAUTH addr SSH_ADDR_SUFF
+    if re_at(p.ssh_maxauth, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            let sp = bloodguard.scan.skip_blanks(s, p2)
+            if re_at(p.ssh_addr_suff, s, sp) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    // ssh_noidentifstring variants
+    if re_at(p.ssh_noidentif, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+            let sp = bloodguard.scan.skip_blanks(s, p2)
+            if re_at(p.ssh_addr_suff, s, sp) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    if re_at(p.ssh_disconnect, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if re_at(p.ssh_preauth_suff, s, p2) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    if re_at(p.ssh_connclosed, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if re_at(p.ssh_preauth_suff, s, p2) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 2)) }
+            }
+        }
+    }
+    // ssh_badprotocol
+    if re_at(p.ssh_badproto, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            // suffix [ \n].* — always satisfied by end-of-line newline
+            return .Some((atext, akind, 10))
+        }
+    }
+    // ssh_invalid_format
+    if re_at(p.ssh_invfmt_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if re_at(p.ssh_invfmt_suff, s, p2) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    // ssh_badkex
+    if re_at(p.ssh_badkex_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if re_at(p.ssh_badkex_suff, s, p2) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    // ssh_timeout (danger 1)
+    if re_at(p.ssh_timeout1, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            let sp = bloodguard.scan.skip_blanks(s, p2)
+            if re_at(p.ssh_timeout_suff1, s, sp) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 1)) }
+            }
+        }
+    }
+    if re_at(p.ssh_timeout2, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if re_at(p.ssh_timeout_suff2, s, p2) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 1)) }
+            }
+        }
+    }
+    .None
+}
+
+/// Format an attack the way sshg-parser prints it: "service addr kind danger"
+pub fn format_attack(a: Attack) -> str {
+    "${a.service} ${a.addr} ${a.kind} ${a.danger}"
+}
+
+fn no_resolve(addr: str) -> Option<(str, u64)> { .None }
+
+/// Parse a single log line (with or without trailing newline) into an
+/// attack. Hostname addresses are resolved through `resolve`, which maps a
+/// hostname to (ip text, kind).
+fn finish(move atext: str, akind: u64, service: u64, danger: u64, resolve: fn(str) -> Option<(str, u64)>) -> Option<Attack> {
+    if resolve_if_host(atext, akind, resolve) is .Some((rtext, rkind)) {
+        .Some(mk(service, rtext, rkind, danger))
+    } else {
+        .None
+    }
+}
+
+fn try_services(p: Patterns, m: str) -> Option<(str, u64, u64, u64)> {
+    if match_ssh(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_SSH)) }
+    if match_dropbear(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_DROPBEAR)) }
+    if match_sshguard(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_SSHGUARD)) }
+    if match_bind(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_BIND)) }
+    if match_dovecot(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_DOVECOT)) }
+    if match_uwimap(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_UWIMAP)) }
+    if match_cyrus(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_CYRUSIMAP)) }
+    if match_cucipop(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_CUCIPOP)) }
+    if match_exim(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_EXIM)) }
+    if match_sendmail(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_SENDMAIL)) }
+    if match_postfix(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_POSTFIX)) }
+    if match_ftp(p, m) is .Some((a, k, d)) {
+        // distinguish which ftp service matched — encoded by pref; simplified:
+        return .Some((a, k, d, ftp_service_of(p, m)))
+    }
+    if match_cockpit(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_COCKPIT)) }
+    if match_clf(p, m) is .Some((a, k, d, svc)) { return .Some((a, k, d, svc)) }
+    if match_opensmtpd(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_OPENSMTPD)) }
+    if match_courier(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_COURIER)) }
+    if match_openvpn(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_OPENVPN)) }
+    if match_gitea(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_GITEA)) }
+    if match_pfsense(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_PFSENSE)) }
+    if match_openvpnps(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_OPENVPN_PS)) }
+    if match_sql(p, m) is .Some((a, k, d, svc)) { return .Some((a, k, d, svc)) }
+    if match_proxmox(p, m) is .Some((a, k, d)) { return .Some((a, k, d, SVC_PROXMOXVE)) }
+    .None
+}
+
+fn ftp_service_of(p: Patterns, m: str) -> u64 {
+    if re_at(p.freebsdftpd_pref, m, 0) is .Some(_) { return SVC_FREEBSDFTPD }
+    if re_at(p.pureftpd_pref, m, 0) is .Some(_) { return SVC_PUREFTPD }
+    if re_at(p.vsftpd_pref, m, 0) is .Some(_) { return SVC_VSFTPD }
+    SVC_PROFTPD
+}
+
+pub fn parse_line_with(p: Patterns, rawline: str, resolve: fn(str) -> Option<(str, u64)>) -> Option<Attack> {
+    let candidates = bloodguard.scan.prefix_candidates(rawline)
+    for i in 0..candidates.len() {
+        let pos = candidates[i]
+        if pos >= rawline.len() { continue }
+        let m: view str = rawline[pos..]
+        if try_services(p, m) is .Some((atext, akind, danger, service)) {
+            if finish(atext, akind, service, danger, resolve) is .Some(a) {
+                return .Some(a)
+            }
+            continue
+        }
+    }
+    .None
+}
+
+pub fn parse_line(p: Patterns, rawline: str) -> Option<Attack> {
+    parse_line_with(p, rawline, no_resolve)
+}
+
+// ----- Dropbear (101) -----
+
+fn match_dropbear(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    // DROPBEAR_BAD_PASSWORD addr ':' INTEGER
+    for i in 0..2u64 {
+        let pref = if i == 0 { p.dropbear_badpass } else { p.dropbear_baduser }
+        if re_at(pref, s, 0) is .Some(p1) {
+            if addr_at(s, p1) is .Some((p2, atext, akind)) {
+                let q = bloodguard.scan.skip_blanks(s, p2)
+                if q < s.len() && s.byte(q) == ':' {
+                    if bloodguard.scan.scan_uint_at(s, q + 1) is .Some((r, _v)) {
+                        if at_eol(s, r) { return .Some((atext, akind, 10)) }
+                    }
+                }
+            }
+        }
+    }
+    // DROPBEAR_EXIT_BEFORE_AUTH_PREF addr ':' INTEGER SUFF
+    if re_at(p.dropbear_exit, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if p2 < s.len() && s.byte(p2) == ':' {
+                if bloodguard.scan.scan_uint_at(s, p2 + 1) is .Some((r, _v)) {
+                    // suffix ">:".*
+                    if s.len() >= r + 2 && s[r..r + 2] == ">:" {
+                        return .Some((atext, akind, 2))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ----- SSHGuard (110) -----
+
+fn match_sshguard(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if rule_pref_addr_suff(p.sshguard_attack_pref, s, p.sshguard_attack_suff, true, false) is .Some(r) {
+        return .Some((r.0, r.1, 10))
+    }
+    if rule_pref_addr_suff(p.sshguard_block_pref, s, p.sshguard_block_suff, true, false) is .Some(r) {
+        return .Some((r.0, r.1, 10))
+    }
+    .None
+}
+
+// ----- BIND (120) -----
+
+fn match_bind(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if rule_pref_addr_suff(p.bind_pref, s, p.bind_suff, true, false) is .Some(r) {
+        .Some((r.0, r.1, 10))
+    } else {
+        .None
+    }
+}
+
+// ----- dovecot (210) -----
+
+fn match_dovecot(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if rule_pref_addr_suff(p.dovecot_pref, s, p.dovecot_suff, true, false) is .Some(r) {
+        return .Some((r.0, r.1, 10))
+    }
+    // PAM variant: pref addr, end of line
+    if re_at(p.dovecot_pam, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+        }
+    }
+    .None
+}
+
+// ----- uwimap (200) -----
+
+fn match_uwimap(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if re_at(p.uwimap_pref, s, 0) is .Some(p1) {
+        let q = bloodguard.scan.skip_blanks(s, p1)
+        if q < s.len() && s.byte(q) == '[' {
+            if bloodguard.scan.scan_addr_at(s, q + 1) is .Some((p2, atext, akind)) {
+                if p2 < s.len() && s.byte(p2) == ']' {
+                    if at_eol(s, p2 + 1) { return .Some((atext, akind, 10)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ----- cyrusimap (220) -----
+
+fn match_cyrus(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if rule_pref_addr_suff(p.cyrus_pref, s, p.cyrus_suff, true, false) is .Some(r) {
+        .Some((r.0, r.1, 10))
+    } else {
+        .None
+    }
+}
+
+// ----- cucipop (230) -----
+
+fn match_cucipop(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if re_at(p.cucipop_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+        }
+    }
+    .None
+}
+
+// ----- exim (240) -----
+
+fn match_exim(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if re_at(p.exim_auth_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if exim_auth_suff_match(s, p2) {
+                return .Some((atext, akind, 10))
+            }
+        }
+    }
+    // SMTP AUTH LOGIN variants
+    if re_at(p.exim_login_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            for k in 0..2u64 {
+                let lit = if k == 0 { "] (AUTH command used when not advertised)" } else { "] (LOGIN authentication mechanism not supported)" }
+                // suffix regex: "] "(AUTH ...|LOGIN ...)  — literal after ]
+                let rest: view str = if p2 < s.len() { s[p2..] } else { "" }
+                let want = if k == 0 { "] AUTH command used when not advertised" } else { "] LOGIN authentication mechanism not supported" }
+                let _ = lit
+                if rest.starts_with(want) {
+                    return .Some((atext, akind, 10))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ----- sendmail (250) -----
+
+fn match_sendmail(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    // relay denied: pref addr ']'
+    if re_at(p.sendmail_relay_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if p2 < s.len() && s.byte(p2) == ']' {
+                if at_eol(s, p2 + 1) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    // auth failure: pref addr ']' then anything
+    if re_at(p.sendmail_auth_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if p2 < s.len() && s.byte(p2) == ']' {
+                return .Some((atext, akind, 10))
+            }
+        }
+    }
+    .None
+}
+
+// ----- postfix (260) -----
+
+/// postfixsrc: addr ']' optport — scan addr at pos, require ']' and optional
+/// :port; return position after the port (or after ']').
+fn postfixsrc(s: str, pos: u64) -> Option<(u64, str, u64)> {
+    let q = bloodguard.scan.skip_blanks(s, pos)
+    if bloodguard.scan.scan_addr_at(s, q) is .Some((p2, atext, akind)) {
+        if p2 < s.len() && s.byte(p2) == ']' {
+            let r = p2 + 1
+            if r < s.len() && s.byte(r) == ':' {
+                if bloodguard.scan.scan_uint_at(s, r + 1) is .Some((r2, _v)) {
+                    return .Some((r2, atext, akind))
+                }
+                return .Some((r, atext, akind))
+            }
+            return .Some((r, atext, akind))
+        }
+    }
+    .None
+}
+
+/// postfixsrc without consuming the optional port: addr ']' only.
+fn postfixsrc_noport(s: str, pos: u64) -> Option<(u64, str, u64)> {
+    let q = bloodguard.scan.skip_blanks(s, pos)
+    if bloodguard.scan.scan_addr_at(s, q) is .Some((p2, atext, akind)) {
+        if p2 < s.len() && s.byte(p2) == ']' {
+            return .Some((p2 + 1, atext, akind))
+        }
+    }
+    .None
+}
+
+fn match_postfix(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    // SASL login err: pref postfixsrc suff
+    if re_at(p.postfix_sasl_pref, s, 0) is .Some(p1) {
+        if postfixsrc(s, p1) is .Some((p2, atext, akind)) {
+            if re_at(p.postfix_sasl_suff, s, p2) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    // lost connection: pref postfixsrc, then end
+    if re_at(p.postfix_noauth_pref, s, 0) is .Some(p1) {
+        if postfixsrc(s, p1) is .Some((p2, atext, akind)) {
+            if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+        }
+    }
+    // greylist: pref addr suff(",.*")
+    if re_at(p.postfix_greylist_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if p2 < s.len() && s.byte(p2) == ',' {
+                return .Some((atext, akind, 10))
+            }
+        }
+    }
+    // non-SMTP: pref postfixsrc suff ":".* — the ':' right after ']' always matches
+    if re_at(p.postfix_nonsmtp_pref, s, 0) is .Some(p1) {
+        if postfixsrc_noport(s, p1) is .Some((p2, atext, akind)) {
+            if p2 < s.len() && s.byte(p2) == ':' {
+                return .Some((atext, akind, 10))
+            }
+        }
+    }
+    // postscreen: pref postfixsrc suff ":".* — same reasoning
+    if re_at(p.postscreen_pref, s, 0) is .Some(p1) {
+        if postfixsrc_noport(s, p1) is .Some((p2, atext, akind)) {
+            if p2 < s.len() && s.byte(p2) == ':' {
+                return .Some((atext, akind, 10))
+            }
+        }
+    }
+    .None
+}
+
+// ----- FTP services (300-330) -----
+
+fn match_ftp(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    // freebsdftpd
+    if rule_pref_addr_suff(p.freebsdftpd_pref, s, p.freebsdftpd_suff, true, false) is .Some(r) {
+        return .Some((r.0, r.1, 10))
+    }
+    // proftpd: HOSTADDR " (" [^\[]+ "["  addr  suff
+    if bloodguard.scan.scan_addr_at(s, 0) is .Some((h1, _htext, _hkind)) {
+        if s.len() > h1 + 2 && s[h1..h1 + 2] == " (" {
+            // scan [^\[]+ then [
+            let r = h1 + 2
+            while r < s.len() && s.byte(r) != '[' {
+                r += 1
+            }
+            if r < s.len() && r > h1 + 2 {
+                if bloodguard.scan.scan_addr_at(s, r + 1) is .Some((p2, atext, akind)) {
+                    if re_at(p.proftpd_suff, s, p2) is .Some(p3) {
+                        if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+                    }
+                    if re_at(p.proftpd_suff2, s, p2) is .Some(p3) {
+                        if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+                    }
+                }
+            }
+        }
+    }
+    // pureftpd
+    if rule_pref_addr_suff(p.pureftpd_pref, s, p.pureftpd_suff, true, false) is .Some(r) {
+        return .Some((r.0, r.1, 10))
+    }
+    // vsftpd: pref addr '"'
+    if re_at(p.vsftpd_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if p2 < s.len() && s.byte(p2) == '"' {
+                if at_eol(s, p2 + 1) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    .None
+}
+
+// ----- cockpit (340) -----
+
+fn match_cockpit(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if re_at(p.cockpit_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+            // optional suffix:  +"user=".+
+            let rest: view str = if p2 < s.len() { s[p2..] } else { "" }
+            let sp = bloodguard.scan.skip_blanks(s, p2)
+            if sp > p2 && s.len() >= sp + 5 && s[sp..sp + 5] == "user=" {
+                return .Some((atext, akind, 10))
+            }
+            let _ = rest
+        }
+    }
+    .None
+}
+
+// ----- OpenSMTPD (270) -----
+
+fn match_opensmtpd(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if re_at(p.opensmtpd_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            let sp = bloodguard.scan.skip_blanks(s, p2)
+            if re_at(p.opensmtpd_suff_auth, s, sp) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+            if re_at(p.opensmtpd_suff_cmd, s, sp) is .Some(p3) {
+                if at_eol(s, p3) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    .None
+}
+
+// ----- courier (280) -----
+
+fn match_courier(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if re_at(p.courier_pref, s, 0) is .Some(p1) {
+        let q = bloodguard.scan.skip_blanks(s, p1)
+        if q < s.len() && s.byte(q) == '[' {
+            if bloodguard.scan.scan_addr_at(s, q + 1) is .Some((p2, atext, akind)) {
+                if p2 < s.len() && s.byte(p2) == ']' {
+                    if at_eol(s, p2 + 1) { return .Some((atext, akind, 10)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ----- openvpn (400) -----
+
+fn match_openvpn(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    // addr OPENVPN_TLS_ERR_SUFF   or   '[' addr ']' OPENVPN_TLS_ERR_SUFF
+    if s.len() > 0 && s.byte(0) == '[' {
+        if bloodguard.scan.scan_addr_at(s, 1) is .Some((p1, atext, akind)) {
+            if p1 < s.len() && s.byte(p1) == ']' {
+                if re_at(p.openvpn_suff, s, p1 + 1) is .Some(p2) {
+                    if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+                }
+            }
+        }
+    }
+    if bloodguard.scan.scan_addr_at(s, 0) is .Some((p1, atext, akind)) {
+        if re_at(p.openvpn_suff, s, p1) is .Some(p2) {
+            if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+        }
+    }
+    .None
+}
+
+// ----- gitea (500) -----
+
+fn strip_color_codes(p: Patterns, s: str) -> str {
+    if !s.contains("\x1b") { return s.clone() }
+    let out = ""
+    let pos: u64 = 0
+    loop (cur: u64 = 0) {
+        if cur >= s.len() { break }
+        if s.byte(cur) == 27 {
+            if re_at(p.color_code, s, cur) is .Some(e) {
+                continue(e)
+            }
+        }
+        cur += 1
+        continue(cur)
+    }
+    // simple byte loop rebuild
+    let r: u64 = 0
+    while r < s.len() {
+        if s.byte(r) == 27 {
+            if re_at(p.color_code, s, r) is .Some(e) {
+                r = e
+                continue
+            }
+        }
+        out.push(s[r..r + 1])
+        r += 1
+    }
+    let _ = pos
+    out
+}
+
+fn match_gitea(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    let clean = strip_color_codes(p, s)
+    let m: view str = clean
+    if re_at(p.gitea_pref, m, 0) is .Some(p1) {
+        let q = bloodguard.scan.skip_blanks(m, p1)
+        if q < m.len() && m.byte(q) == '[' {
+            if bloodguard.scan.scan_addr_at(m, q + 1) is .Some((p2, atext, akind)) {
+                if p2 < m.len() && m.byte(p2) == ']' {
+                    return .Some((atext, akind, 10))
+                }
+            }
+        }
+        if bloodguard.scan.scan_addr_at(m, q) is .Some((p2, atext, akind)) {
+            // optional port suffix: ":"[0-9]{1,5}":" anything, or end
+            if at_eol(m, p2) { return .Some((atext, akind, 10)) }
+            if p2 < m.len() && m.byte(p2) == ':' {
+                return .Some((atext, akind, 10))
+            }
+        }
+    }
+    .None
+}
+
+// ----- pfsense (380) -----
+
+fn match_pfsense(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if re_at(p.pfsense_pref, s, 0) is .Some(p1) {
+        if addr_at(s, p1) is .Some((p2, atext, akind)) {
+            if at_eol(s, p2) { return .Some((atext, akind, 10)) }
+        }
+    }
+    .None
+}
+
+// ----- openvpn portshare (410) -----
+
+fn match_openvpnps(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if re_at(p.openvpnps_pref, s, 0) is .Some(p1) {
+        let q = bloodguard.scan.skip_blanks(s, p1)
+        let mutpos = q
+        let mutbracket = false
+        if q < s.len() && s.byte(q) == '[' {
+            mutpos = q + 1
+            mutbracket = true
+        }
+        if bloodguard.scan.scan_addr_at(s, mutpos) is .Some((p2, atext, akind)) {
+            let p3 = if mutbracket {
+                if p2 < s.len() && s.byte(p2) == ']' { p2 + 1 } else { return .None }
+            } else {
+                p2
+            }
+            if re_at(p.openvpnps_suff, s, p3) is .Some(p4) {
+                if at_eol(s, p4) { return .Some((atext, akind, 10)) }
+            }
+        }
+    }
+    .None
+}
+
+// ----- mssql (600) / mysql (601) -----
+
+fn match_sql(p: Patterns, s: str) -> Option<(str, u64, u64, u64)> {
+    for i in 0..4u64 {
+        let pref = if i == 0 {
+            p.mssql_pref1
+        } else if i == 1 {
+            p.mssql_pref2
+        } else if i == 2 {
+            p.mssql_pref3
+        } else {
+            p.mssql_pref4
+        }
+        if re_at(pref, s, 0) is .Some(p1) {
+            if addr_at(s, p1) is .Some((p2, atext, akind)) {
+                if p2 < s.len() && s.byte(p2) == ']' {
+                    if at_eol(s, p2 + 1) { return .Some((atext, akind, 10, 600)) }
+                }
+            }
+        }
+    }
+    // mysql: INTEGER MYSQL_PREF MYSQL_ACCESS_DENIED_PREF addr MYSQL_ACCESS_DENIED_SUFF
+    if bloodguard.scan.scan_uint_at(s, 0) is .Some((n1, _v)) {
+        let q = bloodguard.scan.skip_blanks(s, n1)
+        if re_at(p.mysql_pref, s, q) is .Some(p1) {
+            let q2 = bloodguard.scan.skip_blanks(s, p1)
+            if re_at(p.mysql_denied_pref, s, q2) is .Some(p2) {
+                if bloodguard.scan.scan_addr_at(s, p2) is .Some((p3, atext, akind)) {
+                    if p3 < s.len() && s.byte(p3) == '\'' {
+                        return .Some((atext, akind, 10, 601))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ----- proxmoxve (700) -----
+
+fn match_proxmox(p: Patterns, s: str) -> Option<(str, u64, u64)> {
+    if rule_pref_addr_suff(p.proxmox_pref, s, p.proxmox_suff, true, false) is .Some(r) {
+        .Some((r.0, r.1, 10))
+    } else {
+        .None
+    }
+}
+
+// ----- CLF (350/360/370) -----
+
+/// A whitespace-delimited token with quote awareness: returns (end, is_string).
+fn scan_clf_field(s: str, pos: u64) -> Option<(u64, bool)> {
+    if pos >= s.len() { return .None }
+    if s.byte(pos) == '"' {
+        // STRING: "[^"]*"
+        let r = pos + 1
+        while r < s.len() && s.byte(r) != '"' {
+            r += 1
+        }
+        if r >= s.len() { return .None }
+        return .Some((r + 1, true))
+    }
+    if s.byte(pos) == '[' {
+        // bracketed token (timestamp): scan to ']'
+        let r = pos + 1
+        while r < s.len() && s.byte(r) != ']' {
+            r += 1
+        }
+        if r >= s.len() { return .None }
+        return .Some((r + 1, false))
+    }
+    // unquoted run of non-space
+    let r = pos
+    while r < s.len() && s.byte(r) != ' ' && s.byte(r) != '\t' && s.byte(r) != '\n' && s.byte(r) != '\r' {
+        r += 1
+    }
+    if r == pos { return .None }
+    .Some((r, false))
+}
+
+fn is_clf_field_text(t: str) -> bool {
+    // clffield: STRING | WORD | '-'  (WORD: [a-zA-Z0-9][-_a-zA-Z0-9]+)
+    if t == "-" { return true }
+    if t.len() < 2 { return false }
+    let c0 = t.byte(0)
+    let ok0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+    if !ok0 { return false }
+    for i in 1..t.len() {
+        let c = t.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+fn match_clf(p: Patterns, s: str) -> Option<(str, u64, u64, u64)> {
+    // addr clffield clffield CLF_TIMESTAMP clfrequest clfstatus clfbytes clfext clfsuffix
+    if bloodguard.scan.scan_addr_at(s, 0) is .None { return .None }
+    let (p0, atext, akind) = bloodguard.scan.scan_addr_at(s, 0) ?? (0, "", 0)
+    if p0 >= s.len() || s.byte(p0) != ' ' { return .None }
+    // tokenize the rest into fields with positions
+    let toks: Vec<(u64, u64, bool)> = []
+    let pos = p0
+    loop (cur: u64 = pos) {
+        // skip spaces (need at least one before a token, except end)
+        let sp = bloodguard.scan.skip_blanks(s, cur)
+        if sp >= s.len() { break }
+        if scan_clf_field(s, sp) is .Some((e, is_str)) {
+            toks.push((sp, e, is_str))
+            continue(e)
+        }
+        break
+    }
+    // need at least: field field timestamp request status (bytes...) → 5 tokens
+    if toks.len() < 5 { return .None }
+    // fields 0,1: clffield
+    for k in 0..2u64 {
+        let (ts, te, is_str) = toks[k]
+        let text: view str = s[ts..te]
+        if is_str { continue }
+        if !is_clf_field_text(text) { return .None }
+    }
+    // token 2: CLF_TIMESTAMP
+    let (ts2, te2, is_str2) = toks[2]
+    if is_str2 { return .None }
+    if re_at(p.clf_timestamp, s, ts2) is .Some(te) {
+        if te != te2 { return .None }
+    } else {
+        return .None
+    }
+    // token 3: the request — must be a quoted string
+    let (ts3, te3, is_str3) = toks[3]
+    if !is_str3 { return .None }
+    let req: view str = s[ts3 + 1..te3 - 1]
+    // token 4: status integer
+    let (ts4, te4, is_str4) = toks[4]
+    if is_str4 { return .None }
+    if bloodguard.scan.scan_uint_at(s, ts4) is .None { return .None }
+    let (ste, status) = bloodguard.scan.scan_uint_at(s, ts4) ?? (0, 0)
+    if ste != te4 { return .None }
+    // token 5 (optional): bytes — INTEGER or clffield
+    // remaining tokens must be valid clffields; final token may be CLF_SUFFIX
+    let idx: u64 = 5
+    if idx < toks.len() {
+        // bytes field
+        let (bs, be, bs_str) = toks[idx]
+        let btext: view str = s[bs..be]
+        if bs_str {
+            // quoted strings count as clffield
+        } else if bloodguard.scan.scan_uint_at(s, bs) is .Some((be2, _v)) {
+            if be2 != be { return .None }
+        } else if !is_clf_field_text(btext) {
+            return .None
+        }
+        idx += 1
+    }
+    // extra fields
+    loop (cur: u64 = idx) {
+        if cur >= toks.len() { break }
+        let (xs, xe, xs_str) = toks[cur]
+        let xtext: view str = s[xs..xe]
+        // CLF_SUFFIX: "(" digits (. [0.-9]+)? ")"
+        if !xs_str && xtext.len() > 2 && xtext.byte(0) == '(' && cur == toks.len() - 1 {
+            // validate suffix form roughly: (digits.anything)
+            let inner: view str = xtext[1..xtext.len() - 1]
+            if xtext.byte(xtext.len() - 1) == ')' && inner.len() > 0 {
+                let c0 = inner.byte(0)
+                if c0 >= '0' && c0 <= '9' {
+                    break
+                }
+            }
+        }
+        if xs_str {
+            // string ok
+        } else if !is_clf_field_text(xtext) {
+            return .None
+        }
+        continue(cur + 1)
+    }
+    // the last token must reach end-of-line
+    let (ls, le, _lstr) = toks[toks.len() - 1]
+    let _ = ls
+    if !at_eol(s, le) { return .None }
+    // classify
+    let service: u64 = 0
+    if is_cms_login(req) {
+        service = 370
+    } else if is_web_probe(req) {
+        service = 360
+    }
+    if status == 401 {
+        service = 350
+    } else if service == 370 {
+        if status != 200 { return .None }
+    } else if service == 360 {
+        if status < 400 { return .None }
+    } else if status == 444 {
+        service = 360
+    }
+    if service == 0 { return .None }
+    .Some((atext, akind, 10, service))
+}
+
+// ----- procedural matchers replacing over-complex regexes -----
+
+/// exim auth suffix: "]"(:digits)? then text containing
+/// ": 535 Incorrect authentication data", optionally ending with " (set_id=..."
+fn exim_auth_suff_match(s: str, pos: u64) -> bool {
+    if pos >= s.len() || s.byte(pos) != ']' { return false }
+    let r = pos + 1
+    if r < s.len() && s.byte(r) == ':' {
+        if bloodguard.scan.scan_uint_at(s, r + 1) is .Some((r2, _v)) {
+            r = r2
+        }
+    }
+    let rest: view str = if r < s.len() { s[r..] } else { "" }
+    if !rest.contains(": 535 Incorrect authentication data") { return false }
+    // before the marker must be empty, or start with " I=" / " U="
+    if rest.len() >= 2 {
+        let c0 = rest.byte(0)
+        if c0 != ':' {
+            if !(rest.starts_with(" I=") || rest.starts_with(" U=")) { return false }
+        }
+    }
+    true
+}
+
+/// split "METHOD path HTTP/x" request; validate structure, return (method, path).
+fn split_request(req: str) -> Option<(str, str)> {
+    let first_sp = try { req.find(" ")? } catch { NotFound { .. } => 99999 }
+    if first_sp == 99999 { return .None }
+    let meth: view str = req[0..first_sp]
+    let rest: view str = req[first_sp + 1..]
+    // path ends before final " HTTP/"
+    let last = try { rest.find(" HTTP/")? } catch { NotFound { .. } => 99999 }
+    if last == 99999 { return .None }
+    let path: view str = rest[0..last]
+    let ver: view str = rest[last + 1..]
+    // validate HTTP/[0-9](\.[0-9])?
+    if !ver.starts_with("HTTP/") { return .None }
+    let vnum: view str = ver[5..]
+    if vnum.len() != 1 && vnum.len() != 3 { return .None }
+    let c0 = vnum.byte(0)
+    if c0 < '0' || c0 > '9' { return .None }
+    if vnum.len() == 3 {
+        if vnum.byte(1) != '.' { return .None }
+        let c2 = vnum.byte(2)
+        if c2 < '0' || c2 > '9' { return .None }
+    }
+    let mo = ""
+    mo.push(meth)
+    let po = ""
+    po.push(path)
+    .Some((mo, po))
+}
+
+fn path_has_after_slash(path: str, prefixes: Vec<str>) -> bool {
+    // any '/' in path followed by one of the prefixes
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            let rest: view str = path[i + 1..]
+            for j in 0..prefixes.len() {
+                let pre = prefixes.get_cloned(j) ?? ""
+                if rest.starts_with(pre) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// CLF web-probe request classification.
+fn is_web_probe(req: str) -> bool {
+    if split_request(req) is .None { return false }
+    let (meth, path) = split_request(req) ?? ("", "")
+    if !(meth == "GET" || meth == "HEAD" || meth == "PUT" || meth == "POST" || meth == "DELETE") {
+        return false
+    }
+    // webmail after slash
+    let webmail: Vec<str> = ["roundcube", "mail", "extmail", "horde", "webmail", "vwebmail", "v-webmail"]
+    if path_has_after_slash(path, webmail) { return true }
+    // phpmyadmin family: (php)?[Mm]y[Aa]dmin or pma, optional typo3//xampp//admin/ prefix
+    let lower_needles: Vec<str> = ["pma", "myadmin", "myAdmin", "Myadmin", "MyAdmin"]
+    for j in 0..lower_needles.len() {
+        let n = lower_needles.get_cloned(j) ?? ""
+        if path.contains(n) { return true }
+    }
+    // wordpress
+    let wp: Vec<str> = ["wp-admin.php", "wp-config.php", "wp-login.php", "wp-signup.php"]
+    for j in 0..wp.len() {
+        let n = wp.get_cloned(j) ?? ""
+        if path.contains(n) { return true }
+    }
+    // joomla
+    if path.contains("index.php?option=com_") { return true }
+    if path.contains("cgi-bin") { return true }
+    if path.contains("mysqladmin") { return true }
+    false
+}
+
+/// CLF CMS login POST classification.
+fn is_cms_login(req: str) -> bool {
+    if split_request(req) is .None { return false }
+    let (meth, path) = split_request(req) ?? ("", "")
+    if meth != "POST" { return false }
+    if path.contains("/wp-login") { return true }
+    if path.contains("/typo3/?loginProvider=") { return true }
+    if path.contains("/contao/login?_hash=") { return true }
+    false
+}

@@ -1,0 +1,1225 @@
+// bloodguard — a Linux rewrite of SSHGuard in Blood.
+// Single-process pipeline: log sources → attack parser → scoring engine →
+// firewall backend.
+
+namespace bloodguard.main
+
+fn service_name(service: u64) -> str {
+    if service == 100 { return "SSH" }
+    if service == 101 { return "Dropbear" }
+    if service == 110 { return "SSHGuard" }
+    if service == 120 { return "BIND" }
+    if service == 200 { return "UW IMAP" }
+    if service == 210 { return "Dovecot" }
+    if service == 220 { return "Cyrus IMAP" }
+    if service == 230 { return "CUCIPOP" }
+    if service == 240 { return "exim" }
+    if service == 250 { return "Sendmail" }
+    if service == 260 { return "Postfix" }
+    if service == 270 { return "OpenSMTPD" }
+    if service == 280 { return "Courier" }
+    if service == 300 { return "FreeBSD FTPD" }
+    if service == 310 { return "ProFTPD" }
+    if service == 320 { return "PureFTPD" }
+    if service == 330 { return "VSFTPD" }
+    if service == 340 { return "Cockpit" }
+    if service == 350 { return "CLF Unauthorized" }
+    if service == 360 { return "CLF Probes" }
+    if service == 370 { return "CMS Framework" }
+    if service == 380 { return "pfSense" }
+    if service == 400 { return "OpenVPN" }
+    if service == 410 { return "OpenVPN Portshare" }
+    if service == 500 { return "Gitea" }
+    if service == 600 { return "MSSQL" }
+    if service == 601 { return "MYSQL" }
+    if service == 700 { return "Proxmox VE" }
+    "unknown service"
+}
+
+// ----- logging -----
+
+const LOG_ERR: u64 = 3
+const LOG_WARNING: u64 = 4
+const LOG_NOTICE: u64 = 5
+const LOG_INFO: u64 = 6
+const LOG_DEBUG: u64 = 7
+
+fn log(level: u64, msg: str, debug_enabled: bool) needs { std.sys.Stdio } {
+    if level == LOG_DEBUG && !debug_enabled { return }
+    std.sys.Stdio.eprintln("sshguard: ${msg}")
+}
+
+// ----- dns resolution via getent -----
+
+fn push_unique(mut v: Vec<str>, move x: str) {
+    if !v.contains(x) { v.push(x) }
+}
+
+/// Resolve a hostname to IP address strings, IPv4 first then IPv6,
+/// mirroring the original parser's getaddrinfo ordering.
+pub fn resolve_host(name: str) -> Vec<str> needs { std.sys.Process } {
+    let out4: Vec<str> = []
+    let out6: Vec<str> = []
+    let out: Vec<str> = []
+    if run_getent(name) is .Some(text) {
+        for line in text.lines() {
+            let t = line.trim()
+            if t.len() == 0 { continue }
+            // first whitespace-separated field is the address
+            let sp = try { t.find(" ")? } catch { NotFound { .. } => 9999999 }
+            let addr = ""
+            if sp == 9999999 {
+                addr.push(t[0..])
+            } else {
+                addr.push(t[0..sp])
+            }
+            if addr.len() == 0 { continue }
+            if addr.contains(":") {
+                push_unique(mut out6, addr)
+            } else {
+                push_unique(mut out4, addr)
+            }
+        }
+    }
+    for i in 0..out4.len() { out.push(out4.get_cloned(i) ?? "") }
+    for i in 0..out6.len() { out.push(out6.get_cloned(i) ?? "") }
+    out
+}
+
+fn run_getent(name: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("getent")
+    std.sys.arg(mut cmd, "ahosts")
+    std.sys.arg(mut cmd, name)
+    let res = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        _ => return .None
+    }
+    .Some(res.stdout.clone())
+}
+
+// ----- blacklist file -----
+
+/// Parse blacklist file contents; returns entries (service, kind, addr).
+pub fn parse_blacklist(contents: str) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    for line in contents.lines() {
+        if line.len() == 0 { continue }
+        let c0 = line.byte(0)
+        if c0 == '#' || c0 == ' ' || c0 == '\t' { continue }
+        // format: time|service|kind|address
+        let parts = line.split("|")
+        if parts.len() < 4 { continue }
+        let service = bloodguard.main.parse_u64_simple(parts.get_cloned(1) ?? "")
+        let kind = bloodguard.main.parse_u64_simple(parts.get_cloned(2) ?? "")
+        let addr = parts.get_cloned(3) ?? ""
+        if kind != 4 && kind != 6 { continue }
+        if addr.len() == 0 { continue }
+        out.push((service, kind, addr))
+    }
+    out
+}
+
+fn parse_u64_simple(s: str) -> u64 {
+    if bloodguard.scan.scan_uint_at(s, 0) is .Some((e, v)) {
+        if e == s.len() { return v }
+    }
+    0
+}
+
+// ----- firewall execution -----
+
+/// Run one argv as a command; returns false on failure. Failures of
+/// firewall commands are logged but not fatal (mirroring the shell backends,
+/// which ignore individual command failures).
+fn run_argv(argv: Vec<str>, debug: bool) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if argv.len() == 0 { return true }
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "")
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
+    }
+    let ok = try {
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok {
+        log(LOG_WARNING, "firewall command failed: ${argv}", debug)
+    }
+    ok
+}
+
+/// Send one firewall-protocol line to the writer task.
+fn send_fw(fwsink: std.sync.Sink<str>, move line: str) {
+    let _ = std.sync.Sink.send(fwsink, move line)
+}
+
+/// Quote one argv element for the helper shell: single-quote always,
+/// with the '\'' escape for embedded quotes.
+fn sh_quote(s: str) -> str {
+    let out = "'"
+    for i in 0..s.len() {
+        let ch = s[i..i+1]
+        if ch == "'" {
+            out.push("'\\''")
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push("'")
+    out
+}
+
+/// Join argv into a shell line with every element single-quoted.
+fn join_shell(argv: Vec<str>) -> str {
+    let out = ""
+    for i in 0..argv.len() {
+        if i > 0 { out.push(" ") }
+        out.push(sh_quote(argv[i]))
+    }
+    out
+}
+
+/// Run argv commands directly, logging failures.
+fn exec_argv_cmds(move cmds: Vec<Vec<str>>, debug: bool) needs { std.sys.Process, std.sys.Stdio } {
+    for c in move cmds {
+        let _ = run_argv(c, debug)
+    }
+}
+
+/// Write argv commands as shell lines to a child process stdin.
+fn write_argv_cmds(mut child: std.sys.IoChild, move cmds: Vec<Vec<str>>) {
+    for c in move cmds {
+        let line = join_shell(c)
+        let _ = try {
+            child.write_all("${line}\n")?
+        } catch {
+            _ => ()
+        }
+    }
+}
+
+fn write_raw_line(mut child: std.sys.IoChild, line: str) {
+    let _ = try {
+        child.write_all(line)?
+    } catch {
+        _ => ()
+    }
+}
+
+/// Run a command with `input` fed to its stdin (batch loaders such as
+/// iptables-restore and `ipset restore`). Failures are logged, not fatal —
+/// matching the shell backends, which ignore individual command failures.
+fn run_batch_stdin(argv: Vec<str>, input: str, debug: bool) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if argv.len() == 0 { return true }
+    let cmd = std.sys.argv_command(argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned = try {
+        let v: Option<std.sys.IoChild> = .Some(std.sys.spawn_io(cmd, opts)?)
+        v
+    } catch {
+        _ => Option<std.sys.IoChild>.None
+    }
+    if move spawned is .Some(child) {
+        let _ = try {
+            child.write_all(input)?
+        } catch {
+            _ => ()
+        }
+        child.close_stdin()
+        let res = try {
+            let v: Option<std.sys.Output> = .Some(std.sys.IoChild.close(move child)?)
+            v
+        } catch {
+            _ => Option<std.sys.Output>.None
+        }
+        if res is .Some(out) {
+            let ok = match out.status {
+                .Code { code } => code == 0,
+                _ => false,
+            }
+            if ok { return true }
+            log(LOG_WARNING, "firewall batch command failed: ${argv}: ${out.stderr}", debug)
+        }
+    }
+    false
+}
+
+/// Execute a planned batch of firewall commands directly.
+fn exec_plan(move cmds: Vec<bloodguard.fw.FwBatch>, debug: bool) needs { std.sys.Process, std.sys.Stdio } {
+    for b in move cmds {
+        if b.stdin.len() > 0 {
+            let _ = run_batch_stdin(b.argv, b.stdin, debug)
+        } else {
+            let _ = run_argv(b.argv, debug)
+        }
+    }
+}
+
+/// Render one planned command as a single shell line for the privileged
+/// helper. Stdin-fed batches become a printf pipe into the command; the
+/// helper reads its commands line-by-line, so the payload must not contain
+/// raw newlines — each stdin line becomes its own quoted printf argument.
+fn batch_shell_line(b: bloodguard.fw.FwBatch) -> str {
+    let cmd = join_shell(b.argv)
+    if b.stdin.len() == 0 {
+        return cmd
+    }
+    let args = ""
+    for p in b.stdin.split("\n") {
+        if p.len() > 0 {
+            if args.len() > 0 { args.push(" ") }
+            args.push(sh_quote(p))
+        }
+    }
+    if args.len() == 0 { return cmd }
+    "printf '%s\\n' ${args} | ${cmd}"
+}
+
+/// Write a planned batch of firewall commands to the helper shell.
+fn write_plan(mut helper: std.sys.IoChild, move cmds: Vec<bloodguard.fw.FwBatch>) {
+    for b in move cmds {
+        let line = batch_shell_line(b)
+        let _ = try {
+            helper.write_all("${line}\n")?
+        } catch {
+            _ => ()
+        }
+    }
+}
+
+/// Collect a batch: the first line plus everything already queued.
+fn drain_batch(ch: std.sync.Channel<str>, move first: str) -> Vec<str> {
+    let batch: Vec<str> = [move first]
+    loop {
+        if ch.try_recv() is .Ok(more) {
+            batch.push(more)
+        } else {
+            break
+        }
+    }
+    batch
+}
+
+/// Firewall writer task: the bloodguard embodiment of sshguard's backend
+/// coprocess. Consumes fw-protocol lines ("block X 4 32" etc.) and either:
+///  - external backend: forwards lines verbatim to the coprocess stdin
+///    (the script flushes itself when stdin closes), or
+///  - builtin backends: acts as the backend — init at start, translating
+///    lines into commands executed directly (unprivileged mode) or written
+///    to the privileged helper shell (sandboxed mode). When "flushonexit"
+///    was seen, flushes at channel EOF — even on crashpaths, like the
+///    original's EXIT trap.
+///
+/// Lines are processed in drained batches: a startup blacklist load is
+/// coalesced into a few batched invocations per address family instead of
+/// one process spawn per entry (upstream issue #18).
+fn fw_writer(ch: std.sync.Channel<str>, move rdy: std.sync.Sink<bool>, fwst: bloodguard.main.FwState, sandboxed: bool, debug: bool) needs { std.sys.Process, std.sys.Stdio } {
+    if fwst.kind is .External(path) {
+        fw_writer_external(ch, move rdy, path, debug)
+        return
+    }
+    // builtin backends: initialize (parity: the sshg-fw scripts run fw_init
+    // before their command loop)
+    let flush_on_exit = false
+    if sandboxed {
+        if spawn_helper() is .Some(helper) {
+            let _ = rdy.try_send(true)
+            std.sync.Sink.release(move rdy)
+            write_argv_cmds(mut helper, bloodguard.fw.init_cmds(fwst.kind, fwst.iptables_w))
+            loop {
+                let got = try {
+                    ch.recv()?
+                } catch {
+                    _ => break
+                }
+                let plan = bloodguard.fw.batch_plan(drain_batch(ch, got), fwst.kind, fwst.iptables_w)
+                if plan.flush_on_exit { flush_on_exit = true }
+                write_plan(mut helper, move plan.cmds)
+            }
+            flush_on_exit = drain_fw(ch, mut helper, fwst, flush_on_exit)
+            if flush_on_exit {
+                write_argv_cmds(mut helper, bloodguard.fw.flush_cmds(fwst.kind, fwst.iptables_w))
+            }
+            helper.close_stdin()
+            let _ = try {
+                let _o = std.sys.IoChild.close(move helper)?
+                true
+            } catch {
+                _ => false
+            }
+        } else {
+            log(LOG_WARNING, "could not spawn firewall helper; firewall commands will fail", debug)
+            fw_writer_builtin_direct(ch, move rdy, fwst, debug)
+        }
+    } else {
+        fw_writer_builtin_direct(ch, move rdy, fwst, debug)
+    }
+}
+
+/// Drain remaining queued lines after EOF into the helper.
+fn drain_fw(ch: std.sync.Channel<str>, mut helper: std.sys.IoChild, fwst: bloodguard.main.FwState, flag: bool) -> bool {
+    let out = flag
+    loop {
+        if ch.try_recv() is .Ok(got) {
+            let plan = bloodguard.fw.batch_plan(drain_batch(ch, got), fwst.kind, fwst.iptables_w)
+            if plan.flush_on_exit { out = true }
+            write_plan(mut helper, move plan.cmds)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Builtin backend without privilege separation: execute commands directly.
+fn fw_writer_builtin_direct(ch: std.sync.Channel<str>, move rdy: std.sync.Sink<bool>, fwst: bloodguard.main.FwState, debug: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let _ = rdy.try_send(true)
+    std.sync.Sink.release(move rdy)
+    exec_argv_cmds(bloodguard.fw.init_cmds(fwst.kind, fwst.iptables_w), debug)
+    let flush_on_exit = false
+    loop {
+        let got = try {
+            ch.recv()?
+        } catch {
+            _ => break
+        }
+        let plan = bloodguard.fw.batch_plan(drain_batch(ch, got), fwst.kind, fwst.iptables_w)
+        if plan.flush_on_exit { flush_on_exit = true }
+        exec_plan(move plan.cmds, debug)
+    }
+    loop {
+        if ch.try_recv() is .Ok(got) {
+            let plan = bloodguard.fw.batch_plan(drain_batch(ch, got), fwst.kind, fwst.iptables_w)
+            if plan.flush_on_exit { flush_on_exit = true }
+            exec_plan(move plan.cmds, debug)
+        } else {
+            break
+        }
+    }
+    if flush_on_exit {
+        exec_argv_cmds(bloodguard.fw.flush_cmds(fwst.kind, fwst.iptables_w), debug)
+    }
+}
+
+/// External backend: forward protocol lines verbatim to the coprocess.
+fn fw_writer_external(ch: std.sync.Channel<str>, move rdy: std.sync.Sink<bool>, path: str, debug: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let childopt = spawn_helper_path(path)
+    let _ = rdy.try_send(true)
+    std.sync.Sink.release(move rdy)
+    if move childopt is .Some(child) {
+        loop {
+            let got = try {
+                ch.recv()?
+            } catch {
+                _ => break
+            }
+            write_raw_line(mut child, got)
+        }
+        loop {
+            if ch.try_recv() is .Ok(got) {
+                write_raw_line(mut child, got)
+            } else {
+                break
+            }
+        }
+        // closing stdin ends the backend's read loop; its EXIT trap flushes
+        child.close_stdin()
+        let _ = try {
+            let _o = std.sys.IoChild.close(move child)?
+            true
+        } catch {
+            _ => false
+        }
+    } else {
+        log(LOG_ERR, "could not start firewall backend ${path}", debug)
+        // consume and drop lines so the rest of the daemon keeps working
+        loop {
+            let _g = try {
+                ch.recv()?
+            } catch {
+                _ => break
+            }
+        }
+    }
+}
+
+/// Spawn the privileged helper shell used in sandboxed builtin mode.
+fn spawn_helper() -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "while IFS= read -r line; do eval \"$$line\" </dev/null; done")
+    spawn_pipe_child(cmd)
+}
+
+/// Spawn an external backend script as a coprocess.
+fn spawn_helper_path(path: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    spawn_pipe_child(cmd)
+}
+
+fn spawn_pipe_child(cmd: std.sys.Command) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned = try {
+        let v: Option<std.sys.IoChild> = .Some(std.sys.spawn_io(cmd, opts)?)
+        v
+    } catch {
+        _ => Option<std.sys.IoChild>.None
+    }
+    if move spawned is .Some(child) {
+        .Some(child)
+    } else {
+        Option<std.sys.IoChild>.None
+    }
+}
+
+/// Probe whether iptables supports the -w flag.
+fn probe_iptables_w() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("iptables")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "-V")
+    let ok = try {
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+// ----- reader tasks -----
+
+/// Read a subprocess's stdout, splitting into lines pushed to the sink.
+fn pump_child(move child: std.sys.IoChild, move sink: std.sync.Sink<LoopMsg>) needs { std.sys.Process } {
+    let ls = bloodguard.logsrc.line_splitter()
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let n = try {
+            child.read_stdout_some(mut buf)?
+        } catch {
+            _ => 0
+        }
+        if n == 0 {
+            // EOF
+            if bloodguard.logsrc.flush(mut ls) is .Some(rest) {
+                let _ = sink.try_send(LoopMsg.Line(rest))
+            }
+            break
+        }
+        let text = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+        if text.len() > 0 {
+            for line in move bloodguard.logsrc.feed(mut ls, text) {
+                let _ = sink.try_send(LoopMsg.Line(line))
+            }
+        }
+    }
+    let _ = try {
+        let _out = std.sys.IoChild.close(move child)?
+        true
+    } catch {
+        _ => false
+    }
+    std.sync.Sink.release(move sink)
+}
+
+/// Read stdin lines into the sink (filter mode).
+fn pump_stdin(move sink: std.sync.Sink<LoopMsg>) needs { std.sys.Stdio } {
+    let ls = bloodguard.logsrc.line_splitter()
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            _ => 0
+        }
+        if n == 0 {
+            if bloodguard.logsrc.flush(mut ls) is .Some(rest) {
+                let _ = sink.try_send(LoopMsg.Line(rest))
+            }
+            break
+        }
+        let text = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+        if text.len() > 0 {
+            for line in move bloodguard.logsrc.feed(mut ls, text) {
+                let _ = sink.try_send(LoopMsg.Line(line))
+            }
+        }
+    }
+    std.sync.Sink.release(move sink)
+}
+
+// ----- metrics -----
+
+fn write_metrics(stats_dir: str, logs_read: u64, attacks: u64, danger: u64, blocked: u64) needs { std.sys.Fs } {
+    if stats_dir.len() == 0 { return }
+    let path = "${stats_dir}/sshguard_parser.prom"
+    let body = "sshguard_logs_read_total ${logs_read}\nsshguard_attacks_total ${attacks}\nsshguard_danger_total ${danger}\n"
+    let _ = try { std.sys.write_text(path, body)? } catch { _ => () }
+}
+
+// ----- blacklist append -----
+
+fn blacklist_append(path: str, whenlast: i64, service: u64, kind: u64, addr: str) needs { std.sys.Fs } {
+    let line = "${whenlast}|${service}|${kind}|${addr}\n"
+    let existing = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let body = "${existing}${line}"
+    let _ = try { std.sys.write_text(path, body)? } catch { _ => () }
+}
+
+// ----- usage -----
+
+fn usage() -> str {
+    "Usage: bloodguard [-v] [-h] [-c CONFIG]\n[-a BLACKLIST-THRESHOLD] [-b BLACKLIST-FILE]\n[-m BLOCK_TIME_MULTIPLIER] [-i PID-FILE] [-p BLOCK_TIME]\n[-s DETECTION_TIME] [-w IP-ADDRESS | WHITELIST-FILE] [-l LOG-FILE] [FILES...]"
+}
+
+// ----- main -----
+
+pub fn main() fails { std.sys.IoError, regex.Refused } {
+    provide { std.Unsafe } {
+        provide { bloodguard.dns.CDns } {
+            provide { std.sys.ProcSys } {
+                provide { std.os.EpollSys } {
+                provide { bloodguard.sandbox.CPasswd } {
+                    // Block SIGHUP/SIGINT/SIGTERM (and SIGUSR1, our internal
+                    // watcher wakeup) before any worker threads exist; they
+                    // are caught through a signalfd instead.
+                    // bits: SIGHUP(1)->bit0, SIGINT(2)->bit1,
+                    //       SIGUSR1(10)->bit9, SIGTERM(15)->bit14
+                    let mask = std.sys.SigSet { words: [0; 16] }
+                    mask.words[0] = 16899
+                    let oldmask = std.sys.SigSet { words: [0; 16] }
+                    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut mask, mut oldmask)
+                    provide { std.sys.Host } {
+                        provide { std.tasks.PoolTasks } {
+                            bloodguard.main.run()?
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+}
+
+fn now_secs() -> i64 needs { std.sys.Clock } {
+    // wall clock: pardon/blacklist timestamps interoperate with the originals
+    std.sys.Clock.wall().ns / 1000000000
+}
+
+fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { std.sys.IoError, regex.Refused } {
+    // gather args (std.os.args excludes the program name)
+    let args = std.os.args()
+    // bloodguard extension: -c CONFIG path (extracted before sshguard flags)
+    let cfgpath = "/etc/sshguard.conf"
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        if a == "-c" && i + 1 < args.len() {
+            cfgpath = args.get_cloned(i + 1) ?? cfgpath
+            i += 2
+            continue
+        }
+        rest.push(a)
+        i += 1
+    }
+    // load config file when present
+    let cfg = bloodguard.config.defaults()
+    let cfgtext = try { std.sys.Fs.read_text(cfgpath)? } catch { _ => "" }
+    if cfgtext.len() > 0 {
+        bloodguard.config.apply_conf_text(mut cfg, cfgtext)
+    }
+    // environment integration
+    if std.sys.Env.var("SSHGUARD_STATS_DIR") is .Some(d) {
+        if cfg.stats_dir.len() == 0 { cfg.stats_dir = d }
+    }
+    let debug = std.sys.Env.var("SSHGUARD_DEBUG") is .Some(_)
+
+    let clir = bloodguard.config.apply_cli(mut cfg, rest)
+    if clir is .Help {
+        std.sys.Stdio.eprintln(usage())
+        return
+    }
+    if clir is .Version {
+        std.sys.Stdio.eprintln("bloodguard 0.1.0")
+        return
+    }
+    if clir is .Error(e) {
+        std.sys.Stdio.eprintln("bloodguard: ${e}")
+        return
+    }
+    if clir is .Run(c) {
+        bloodguard.main.serve(c, debug)?
+    }
+}
+
+// ----- serve: the daemon core -----
+
+/// Needs-free resolver passthrough: hostname attackers survive parsing with
+/// kind 0 and are resolved in the main loop, where FFI services live.
+fn passthrough_resolve(addr: str) -> Option<(str, u64)> {
+    .Some((addr.clone(), 0))
+}
+
+struct FwState {
+    kind: bloodguard.fw.FwKind,
+    iptables_w: bool,
+}
+
+/// Messages into the main event loop. Log lines come from the source pumps;
+/// signals come from the signalfd watcher task, so a signal wakes the loop
+/// immediately without any periodic polling.
+enum LoopMsg {
+    Line(str),
+    Signal(i32),
+}
+
+fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { std.sys.IoError, regex.Refused } {
+    log(LOG_INFO, "bloodguard starting.", debug)
+
+    // compile parser patterns
+    let pats = bloodguard.parse.compile_patterns()?
+
+    // whitelist: localhost first (mirroring sshguard), then configured entries
+    let wl = bloodguard.whitelist.open()
+    let _ = bloodguard.whitelist.add(mut wl, "127.0.0.0/8", noresolve_cb)
+    let _ = bloodguard.whitelist.add(mut wl, "::1", noresolve_cb)
+    for i in 0..cfg.whitelist_args.len() {
+        let spec = cfg.whitelist_args.get_cloned(i) ?? ""
+        if spec.len() > 0 && (spec.byte(0) == '/' || spec.byte(0) == '.') {
+            let contents = try { std.sys.Fs.read_text(spec)? } catch { _ => "" }
+            let bad = add_file_runtime(mut wl, contents)
+            if bad > 0 {
+                log(LOG_WARNING, "whitelist file had ${bad} bad lines", debug)
+            }
+        } else {
+            if !add_spec_runtime(mut wl, spec) {
+                log(LOG_WARNING, "whitelist: could not resolve or parse '${spec}'", debug)
+            }
+        }
+    }
+    if cfg.whitelist_file.len() > 0 {
+        let contents = try { std.sys.Fs.read_text(cfg.whitelist_file)? } catch { _ => "" }
+        let _ = add_file_runtime(mut wl, contents)
+    }
+
+    // pidfile (written privileged, before any drop)
+    if cfg.pid_file.len() > 0 {
+        let exists = try { std.sys.Fs.exists(cfg.pid_file)? } catch { _ => false }
+        if exists {
+            log(LOG_ERR, "${cfg.pid_file} already exists; is bloodguard already running?", debug)
+            return
+        }
+        let pidtext = "${std.sys.Process.pid()}\n"
+        std.sys.write_text(cfg.pid_file, pidtext)?
+    }
+
+    // attack database configuration
+    let dbcfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: cfg.threshold,
+        pardon_threshold: cfg.block_time,
+        stale_threshold: cfg.detection_time,
+        block_time_multiplier: cfg.block_time_multiplier,
+        subnet_ipv4: cfg.ipv4_subnet,
+        subnet_ipv6: cfg.ipv6_subnet,
+        aggregate_subnets: cfg.mask_subnet_by_subnet,
+        blacklist_threshold: cfg.blacklist_threshold,
+    }
+    let db = bloodguard.attackdb.open(dbcfg)
+
+    // firewall backend
+    let fwkind = bloodguard.fw.from_config(cfg.backend)
+    let iptw = probe_iptables_w()
+    let fwst = FwState { kind: fwkind, iptables_w: iptw }
+
+    // firewall execution channel: protocol lines flow to a dedicated writer
+    // task acting as the backend coprocess (parity with sshg-fw)
+    let fwch = std.sync.Channel.new<str>(0)
+    let fwsink = fwch.sink()
+
+    // the blocker's first act in the original: ask the backend to flush on exit
+    send_fw(fwsink, bloodguard.fw.proto_flushonexit())
+
+    // blacklist: load and block everything in it at startup
+    let blocked_total: u64 = 0
+    if cfg.blacklist_file.len() > 0 && cfg.blacklist_threshold > 0 {
+        let contents = try { std.sys.Fs.read_text(cfg.blacklist_file)? } catch { _ => "" }
+        let entries = bloodguard.main.parse_blacklist(contents)
+        if entries.len() > 0 {
+            log(LOG_INFO, "blacklist: blocking ${entries.len()} addresses", debug)
+        }
+        for e in move entries {
+            let (service, kind, addr) = e
+            let bits = if kind == 6 { cfg.ipv6_subnet } else { cfg.ipv4_subnet }
+            let _ = service
+            send_fw(fwsink, bloodguard.fw.proto_block(addr, kind, bits))
+        }
+    }
+
+    // blocking signalfd read by the signal watcher task (signals are
+    // already blocked process-wide; SIGUSR1 is the internal stop wakeup)
+    let sigset = std.sys.SigSet { words: [0; 16] }
+    sigset.words[0] = 16899
+    let sigfd = try {
+        std.os.EpollSys.signalfd(-1, sigset, 0)?
+    } catch {
+        _ => -1
+    }
+
+    // sandboxing decision: SSHGUARD_USER env wins, then the config key
+    let dropuser = if std.sys.Env.var("SSHGUARD_USER") is .Some(u) { u } else { cfg.sshguard_user.clone() }
+    let want_drop = dropuser.len() > 0
+
+    // log source plan
+    let have_files = cfg.positional_files.len() > 0 || cfg.files.len() > 0
+    let have_lr = cfg.logreader.len() > 0
+    let tailfiles = if cfg.positional_files.len() > 0 { cfg.positional_files.clone() } else { cfg.files.clone() }
+    let nsources: u64 = if !have_files && !have_lr { 1 } else { (if tailfiles.len() > 0 { 1 } else { 0 }) + (if have_lr && cfg.positional_files.len() == 0 { 1 } else { 0 }) }
+
+    let ch = std.sync.Channel.new<LoopMsg>(0)
+    let empty_pids: Vec<u64> = []
+    let childpids = std.sync.Shared.new_mutex(move empty_pids)
+    // readiness handshake: every spawned child is registered before the drop
+    let readych = std.sync.Channel.new<bool>(0)
+    scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        // firewall writer task: spawns its helper/backend coprocess
+        // privileged, before signaling readiness for the drop
+        let fwtask = fork {
+            let r = readych.sink()
+            fw_writer(fwch, r, fwst, want_drop, debug)
+            0u64
+        }
+        std.Vec.push_linear(mut tasks, fwtask)
+        // pump tasks
+        if !have_files && !have_lr {
+            let t = fork {
+                let r = readych.sink()
+                let p2 = childpids.share()
+                let s2 = ch.sink()
+                let cmd = std.sys.command("cat")
+                if spawn_source_opts(cmd, std.sys.StdinMode.Inherit) is .Some(child) {
+                    let pid = std.sys.IoChild.pid(child).to_u64()
+                    std.sync.Shared.with_mutex(p2) { mut v =>
+                        v.push(pid)
+                    }
+                    let _ = r.try_send(true)
+                    std.sync.Sink.release(move r)
+                    pump_child(move child, move s2)
+                } else {
+                    let _ = r.try_send(true)
+                    std.sync.Sink.release(move r)
+                    std.sync.Sink.release(move s2)
+                }
+                std.sync.Shared.release_mutex(move p2)
+                0u64
+            }
+            std.Vec.push_linear(mut tasks, t)
+        }
+        if tailfiles.len() > 0 {
+            let t = fork {
+                let r = readych.sink()
+                let p2 = childpids.share()
+                let s2 = ch.sink()
+                let cmd = std.sys.command("tail")
+                std.sys.arg(mut cmd, "-F")
+                std.sys.arg(mut cmd, "-n")
+                std.sys.arg(mut cmd, "0")
+                for i in 0..tailfiles.len() {
+                    std.sys.arg(mut cmd, tailfiles.get_cloned(i) ?? "")
+                }
+                if spawn_source_opts(cmd, std.sys.StdinMode.Null) is .Some(child) {
+                    let pid = std.sys.IoChild.pid(child).to_u64()
+                    std.sync.Shared.with_mutex(p2) { mut v =>
+                        v.push(pid)
+                    }
+                    let _ = r.try_send(true)
+                    std.sync.Sink.release(move r)
+                    pump_child(move child, move s2)
+                } else {
+                    let _ = r.try_send(true)
+                    std.sync.Sink.release(move r)
+                    std.sync.Sink.release(move s2)
+                }
+                std.sync.Shared.release_mutex(move p2)
+                0u64
+            }
+            std.Vec.push_linear(mut tasks, t)
+        }
+        if have_lr && cfg.positional_files.len() == 0 {
+            let t = fork {
+                let r = readych.sink()
+                let p2 = childpids.share()
+                let s2 = ch.sink()
+                let cmd = std.sys.command("sh")
+                std.sys.arg(mut cmd, "-c")
+                std.sys.arg(mut cmd, cfg.logreader)
+                if spawn_source_opts(cmd, std.sys.StdinMode.Null) is .Some(child) {
+                    let pid = std.sys.IoChild.pid(child).to_u64()
+                    std.sync.Shared.with_mutex(p2) { mut v =>
+                        v.push(pid)
+                    }
+                    let _ = r.try_send(true)
+                    std.sync.Sink.release(move r)
+                    pump_child(move child, move s2)
+                } else {
+                    let _ = r.try_send(true)
+                    std.sync.Sink.release(move r)
+                    std.sync.Sink.release(move s2)
+                }
+                std.sync.Shared.release_mutex(move p2)
+                0u64
+            }
+            std.Vec.push_linear(mut tasks, t)
+        }
+
+        // signal watcher: a blocking signalfd read that forwards signals as
+        // LoopMsg.Signal, waking the event loop immediately with no polling
+        let sigtask = fork {
+            if sigfd >= 0 {
+                loop {
+                    let info = std.os.SignalfdSiginfo { words: [0; 32] }
+                    let n = try {
+                        std.os.EpollSys.signalfd_read(sigfd, mut info, 128)?
+                    } catch {
+                        _ => 0
+                    }
+                    if n <= 0 { break }
+                    let signo = info.words[0].to_i32()
+                    if signo == 10 { break }
+                    if signo > 0 {
+                        // ephemeral sink: the watcher must not hold the log
+                        // channel open, or producer EOF would never close it
+                        let s2 = ch.sink()
+                        let _ = s2.try_send(LoopMsg.Signal(signo))
+                        std.sync.Sink.release(move s2)
+                    }
+                }
+            }
+            0u64
+        }
+        std.Vec.push_linear(mut tasks, sigtask)
+
+        // wait for every fork to have spawned its child processes
+        let waiters = nsources + 1
+        for _i in 0..waiters {
+            let _ = try {
+                readych.recv()?
+            } catch {
+                _ => false
+            }
+        }
+
+        // drop privileges now that everything privileged is spawned
+        if want_drop {
+            if drop_root(dropuser) {
+                log(LOG_INFO, "dropped privileges to ${dropuser}", debug)
+            } else {
+                log(LOG_WARNING, "could not drop privileges to ${dropuser}", debug)
+            }
+        }
+
+        log(LOG_INFO, "Now monitoring attacks.", debug)
+
+        // event loop
+        event_loop(mut db, pats, wl, fwst, cfg, ch, fwsink, debug, blocked_total)
+
+        // close the command channel: the writer flushes on EOF (the
+        // original's flushonexit EXIT trap), then kill sources so pumps EOF
+        std.sync.Sink.release(move fwsink)
+        std.sync.Shared.with_mutex(childpids) { mut v =>
+            for i in 0..v.len() {
+                let pid = v[i]
+                let _ = try {
+                    std.sys.Process.kill(pid, 9)?
+                } catch {
+                    _ => ()
+                }
+            }
+        }
+        // wake the signal watcher so it exits before we join it
+        let _ = try {
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), 10)?
+        } catch {
+            _ => ()
+        }
+        std.Vec.drain_with(move tasks) { move t =>
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+    std.sync.Shared.release_mutex(move childpids)
+    std.sync.Channel.release(move fwch)
+    std.sync.Channel.release(move readych)
+    std.sync.Channel.release(move ch)
+
+    // shutdown: remove pidfile, flush firewall
+    if cfg.pid_file.len() > 0 {
+        let _ = try { std.sys.Fs.remove(cfg.pid_file)? } catch { _ => () }
+    }
+    log(LOG_INFO, "Exiting.", debug)
+}
+
+/// Drop privileges through the FFI layer. Infallible wrapper: false on error.
+fn drop_root(user: str) -> bool needs { std.Unsafe, bloodguard.sandbox.CPasswd } {
+    provide { bloodguard.sandbox.CPasswd } {
+        provide { std.mem.Arena } {
+            try {
+                bloodguard.sandbox.droproot(user)?
+            } catch {
+                _ => false
+            }
+        }
+    }
+}
+
+/// Spawn a command with piped stdout and the given stdin mode.
+fn spawn_source_opts(cmd: std.sys.Command, stdinmode: std.sys.StdinMode) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: stdinmode,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        _ => return .None
+    }
+    .Some(child)
+}
+
+fn noresolve_cb(_h: str) -> Vec<str> {
+    []
+}
+
+/// Add a whitelist spec, resolving hostnames through libc. Plain IPs and
+/// CIDRs are added directly; anything else is treated as a hostname and
+/// every resolved address is whitelisted (mirroring sshguard).
+fn add_spec_runtime(mut wl: bloodguard.whitelist.Whitelist, spec: str) -> bool needs { std.Unsafe, bloodguard.dns.CDns } {
+    // IP or CIDR specs never need resolution
+    let is_cidr = spec.contains("/")
+    if is_cidr || bloodguard.ip.parse_ip(spec) is .Some(_) {
+        return bloodguard.whitelist.add(mut wl, spec, noresolve_cb)
+    }
+    // hostname: resolve all addresses, preferring nothing — whitelist them all
+    let addrs = try {
+        provide { std.mem.Arena } {
+            bloodguard.dns.resolve_all(spec)?
+        }
+    } catch {
+        _ => []
+    }
+    if addrs.len() == 0 { return false }
+    for a in move addrs {
+        let (txt, _kind) = a
+        let _ = bloodguard.whitelist.add(mut wl, txt, noresolve_cb)
+    }
+    true
+}
+
+/// Load a whitelist file with real hostname resolution. Returns bad line count.
+fn add_file_runtime(mut wl: bloodguard.whitelist.Whitelist, contents: str) -> u64 needs { std.Unsafe, bloodguard.dns.CDns } {
+    let bad: u64 = 0
+    for line in contents.lines() {
+        if line.len() == 0 { continue }
+        if line.byte(0) == '#' { continue }
+        let end = line.len()
+        for i in 0..line.len() {
+            let c = line.byte(i)
+            if c == ' ' || c == '\t' || c == '#' {
+                end = i
+                break
+            }
+        }
+        let specv: view str = line[0..end]
+        if specv.len() == 0 { continue }
+        let spec = ""
+        spec.push(specv)
+        if !add_spec_runtime(mut wl, spec) {
+            bad += 1
+        }
+    }
+    bad
+}
+
+// ----- event loop -----
+
+fn format_block_log(evt: bloodguard.attackdb.BlockEvt) -> str {
+    let timemsg = if evt.pardontime > 0 { "for ${evt.pardontime} secs" } else { "forever" }
+    "Blocking \"${evt.addr}/${evt.bits}\" ${timemsg} (${evt.numhits} attacks in ${evt.attack_span} secs, after ${evt.offender_hits} abuses over ${evt.offender_span} secs.)"
+}
+
+fn event_loop(
+    mut db: bloodguard.attackdb.Db,
+    pats: bloodguard.parse.Patterns,
+    wl: bloodguard.whitelist.Whitelist,
+    fwst: bloodguard.main.FwState,
+    cfg: bloodguard.config.Config,
+    ch: std.sync.Channel<LoopMsg>,
+    fwsink: std.sync.Sink<str>,
+    debug: bool,
+    move blocked_total: u64,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, bloodguard.dns.CDns } {
+    let logs_read: u64 = 0
+    let attacks_total: u64 = 0
+    let danger_total: u64 = 0
+    let last_metrics: i64 = now_secs()
+    // Wall-clock second of the earliest finite block expiry; .None when no
+    // block can expire (idle, or only permanently blacklisted entries).
+    let exp: Option<i64> = bloodguard.attackdb.next_expiry(db)
+    loop {
+        let now = now_secs()
+        // Sleep until the next real event: an incoming log line or signal
+        // (channel wake), the earliest block expiry, or the metrics flush.
+        // Unlike the original's randomized unblock-thread sleep, this wakes
+        // exactly when a block expires and never polls when idle.
+        let deadline: Option<i64> = exp
+        if cfg.stats_dir.len() > 0 {
+            let md = last_metrics + 60
+            if deadline is .Some(d) {
+                if md < d { deadline = .Some(md) }
+            } else {
+                deadline = .Some(md)
+            }
+        }
+        let timeout_ns: u64 = if deadline is .Some(d) {
+            let delta = d - now
+            if delta <= 0 {
+                0
+            } else {
+                // cap at an hour so wall-clock jumps cannot oversleep
+                let capped = if delta > 3600 { 3600 } else { delta }
+                capped.to_u64() * 1000000000
+            }
+        } else {
+            // nothing pending: wait indefinitely for input or a signal
+            315360000000000000
+        }
+        let got = ch.recv_timeout(timeout_ns)
+        let now2 = now_secs()
+        // release blocks at their exact expiry second
+        if exp is .Some(e) {
+            if now2 >= e {
+                let n = sweep_unblocks(mut db, fwsink, debug, now2)
+                if n > 0 {
+                    exp = bloodguard.attackdb.next_expiry(db)
+                }
+            }
+        }
+        if got is .Ok(msg) {
+            if msg is LoopMsg.Signal(signo) {
+                log(LOG_WARNING, "Got signal ${signo}; exiting.", debug)
+                break
+            }
+            if msg is LoopMsg.Line(line) {
+                logs_read += 1
+                if bloodguard.parse.parse_line_with(pats, line, passthrough_resolve) is .Some(att) {
+                    attacks_total += 1
+                    danger_total += att.danger
+                    let before = db.hell.len()
+                    handle_attack(mut db, wl, fwst, cfg, att, fwsink, debug, now2)
+                    if db.hell.len() > before {
+                        // a new block may expire earlier than the current one
+                        exp = bloodguard.attackdb.next_expiry(db)
+                    }
+                    if db.hell.len() > blocked_total {
+                        blocked_total = db.hell.len()
+                    }
+                }
+            }
+        }
+        if got is .Err(std.sync.RecvTimeoutError.Closed) {
+            break
+        }
+        // metrics once a minute
+        if cfg.stats_dir.len() > 0 && now2 - last_metrics >= 60 {
+            write_metrics(cfg.stats_dir, logs_read, attacks_total, danger_total, blocked_total)
+            last_metrics = now2
+        }
+    }
+    // final flush of metrics
+    if cfg.stats_dir.len() > 0 {
+        write_metrics(cfg.stats_dir, logs_read, attacks_total, danger_total, blocked_total)
+    }
+}
+
+fn sweep_unblocks(mut db: bloodguard.attackdb.Db, fwsink: std.sync.Sink<str>, debug: bool, now: i64) -> u64 needs { std.sys.Stdio } {
+    let released = bloodguard.attackdb.unblock_expired(mut db, now)
+    let n = released.len()
+    for r in move released {
+        let (addr, kind, _service, blocked_for) = r
+        log(LOG_NOTICE, "${addr}: unblocking after ${blocked_for} secs", debug)
+        let bits = bloodguard.attackdb.block_bits(db, kind)
+        send_fw(fwsink, bloodguard.fw.proto_release(addr, kind, bits))
+    }
+    n
+}
+
+fn handle_attack(
+    mut db: bloodguard.attackdb.Db,
+    wl: bloodguard.whitelist.Whitelist,
+    fwst: bloodguard.main.FwState,
+    cfg: bloodguard.config.Config,
+    att: bloodguard.parse.Attack,
+    fwsink: std.sync.Sink<str>,
+    debug: bool,
+    now: i64,
+) needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, bloodguard.dns.CDns } {
+    // resolve hostnames (kind 0 passthroughs)
+    let addr = att.addr.clone()
+    let kind = att.kind
+    if kind == 0 {
+        if resolve_runtime(addr) is .Some((rtext, rkind)) {
+            addr = rtext
+            kind = rkind
+        } else {
+            return
+        }
+    }
+    // normalize by subnet for aggregation
+    let normalized = bloodguard.attackdb.normalize(db, addr)
+    // whitelist check
+    if bloodguard.whitelist.is_whitelisted(wl, normalized) {
+        log(LOG_DEBUG, "${normalized}: not blocking (on whitelist)", debug)
+        return
+    }
+    // already blocked check happens inside report, but log first
+    if bloodguard.attackdb.is_blocked(db, normalized, kind) {
+        log(LOG_DEBUG, "${normalized} has already been blocked.", debug)
+        return
+    }
+    let svcname = service_name(att.service)
+    if normalized != addr {
+        log(LOG_INFO, "Attack from \"${addr}\" (aggregated to subnet ${normalized}) on service ${svcname} with danger ${att.danger}.", debug)
+    } else {
+        log(LOG_INFO, "Attack from \"${addr}\" on service ${svcname} with danger ${att.danger}.", debug)
+    }
+    if bloodguard.attackdb.report(mut db, normalized, kind, att.service, att.danger, now) is .Some(evt) {
+        log(LOG_NOTICE, format_block_log(evt), debug)
+        send_fw(fwsink, bloodguard.fw.proto_block(evt.addr, evt.kind, evt.bits))
+        if evt.blacklisted && cfg.blacklist_file.len() > 0 {
+            blacklist_append(cfg.blacklist_file, now, att.service, evt.kind, evt.addr)
+        }
+    }
+}
+
+/// Runtime resolution through libc getaddrinfo FFI.
+fn resolve_runtime(name: str) -> Option<(str, u64)> needs { std.Unsafe, bloodguard.dns.CDns } {
+    provide { std.mem.Arena } {
+        bloodguard.dns.resolve_first(name)
+    }
+}

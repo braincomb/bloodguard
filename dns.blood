@@ -1,0 +1,94 @@
+// bloodguard DNS resolution via libc getaddrinfo (FFI).
+// Mirrors the original parser: IPv4 answers preferred, IPv6 as fallback.
+
+namespace bloodguard.dns
+
+extern service CDns {
+    fn getaddrinfo(node: std.ffi.CStr, service: Option<std.ffi.CStr>, hints: Option<std.ffi.MutPtr<u8>>, mut res: u64) -> i32 = "getaddrinfo"
+    fn freeaddrinfo(res: std.ffi.MutPtr<u8>) = "freeaddrinfo"
+}
+
+extern service CTime {
+    fn time(tloc: Option<std.ffi.MutPtr<i64>>) -> i64 = "time"
+}
+
+/// Wall-clock unix time in seconds.
+pub fn unix_time() -> i64 needs { CTime } {
+    CTime.time(.None)
+}
+
+fn rd_i32(addr: u64) -> i32 needs { std.Unsafe } {
+    std.ffi.MutPtr<i32>.from_raw(addr).read()
+}
+
+fn rd_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr<u64>.from_raw(addr).read()
+}
+
+fn rd_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.MutPtr<u8>.from_raw(addr).read()
+}
+
+fn push_unique(mut v: Vec<(str, u64)>, move x: str, kind: u64) {
+    for i in 0..v.len() {
+        if v[i].0 == x { return }
+    }
+    v.push((x, kind))
+}
+
+/// Resolve all addresses of a host: (canonical address text, kind) pairs,
+/// deduplicated, IPv4 first then IPv6.
+pub fn resolve_all(name: str) -> Vec<(str, u64)> needs { std.Unsafe, CDns, std.mem.Arena } fails { std.Malformed } {
+    let v4: Vec<(str, u64)> = []
+    let v6: Vec<(str, u64)> = []
+    let cs = std.ffi.CStr.from_str(name)?
+    let res: u64 = 0
+    let rc = CDns.getaddrinfo(cs, .None, .None, mut res)
+    if rc != 0 { return [] }
+    let node = res
+    while node != 0 {
+        let family = rd_i32(node + 4)
+        let ai_addr = rd_u64(node + 24)
+        let ai_next = rd_u64(node + 40)
+        if family == 2 && ai_addr != 0 {
+            // sockaddr_in: sin_addr at offset 4
+            let bytes: [u8; 16] = [0; 16]
+            for i in 0..4u64 {
+                bytes[i] = rd_u8(ai_addr + 4 + i)
+            }
+            let ip = bloodguard.ip.Ip { bytes, kind: bloodguard.ip.KIND_V4 }
+            push_unique(mut v4, bloodguard.ip.format_ip(ip), bloodguard.ip.KIND_V4)
+        }
+        if family == 10 && ai_addr != 0 {
+            // sockaddr_in6: sin6_addr at offset 8
+            let bytes: [u8; 16] = [0; 16]
+            for i in 0..16u64 {
+                bytes[i] = rd_u8(ai_addr + 8 + i)
+            }
+            let ip = bloodguard.ip.Ip { bytes, kind: bloodguard.ip.KIND_V6 }
+            push_unique(mut v6, bloodguard.ip.format_ip(ip), bloodguard.ip.KIND_V6)
+        }
+        node = ai_next
+    }
+    if res != 0 {
+        CDns.freeaddrinfo(std.ffi.MutPtr<u8>.from_raw(res))
+    }
+    let out: Vec<(str, u64)> = []
+    for x in move v4 { out.push(x) }
+    for x in move v6 { out.push(x) }
+    out
+}
+
+/// Resolve a host to a single address, IPv4 preferred (matching sshguard's
+/// getaddrinfo-then-AF_INET-then-AF_INET6 order). Returns (text, kind).
+pub fn resolve_first(name: str) -> Option<(str, u64)> needs { std.Unsafe, CDns, std.mem.Arena } {
+    let all = try {
+        bloodguard.dns.resolve_all(name)?
+    } catch {
+        _ => []
+    }
+    if all.len() == 0 { return .None }
+    // v4 entries come first by construction
+    let first = all[0]
+    .Some((first.0.clone(), first.1))
+}

@@ -1,0 +1,671 @@
+// Low-level scanners mirroring SSHGuard's attack_scanner.l token rules.
+
+namespace bloodguard.scan
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_word_char(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == '-' || c == '_'
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+pub fn eq_icase(s: str, t: str) -> bool {
+    if s.len() != t.len() { return false }
+    for i in 0..s.len() {
+        if ascii_lower(s.byte(i)) != ascii_lower(t.byte(i)) { return false }
+    }
+    true
+}
+
+/// Skip blanks (space, tab, newline, CR) starting at pos; return new pos.
+pub fn skip_blanks(s: str, pos: u64) -> u64 {
+    let r = pos
+    while r < s.len() {
+        let c = s.byte(r)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            r += 1
+        } else {
+            break
+        }
+    }
+    r
+}
+
+/// WORD = [a-zA-Z0-9][-_a-zA-Z0-9]+   (at least 2 chars)
+pub fn scan_word_at(s: str, pos: u64) -> Option<u64> {
+    if pos >= s.len() { return .None }
+    let c = s.byte(pos)
+    if !is_alpha(c) && !is_digit(c) { return .None }
+    let r = pos + 1
+    while r < s.len() && is_word_char(s.byte(r)) {
+        r += 1
+    }
+    if r - pos < 2 { return .None }
+    .Some(r)
+}
+
+/// PROCESSNAME char: word chars plus '.' — postfix multi-instance names
+/// look like "postfix-longbeach.org/smtpd" and dots are legal in process
+/// names (upstream issue #9; the original lexer rejects them).
+fn is_proc_char(c: u8) -> bool {
+    is_word_char(c) || c == '.'
+}
+
+/// PROCESSNAME: word chars (and dots), len >= 2, excluding case-insensitive
+/// "sshguard".
+pub fn scan_processname_at(s: str, pos: u64) -> Option<u64> {
+    let r = pos
+    while r < s.len() && is_proc_char(s.byte(r)) {
+        r += 1
+    }
+    let len = r - pos
+    if len < 2 { return .None }
+    if len == 8 && eq_icase(s[pos..r], "sshguard") { return .None }
+    .Some(r)
+}
+
+/// SYSLOG_TAG = PROCESSNAME ("/" PROCESSNAME){0,2}
+pub fn scan_syslog_tag_at(s: str, pos: u64) -> Option<u64> {
+    if scan_processname_at(s, pos) is .Some(r0) {
+        let r = r0
+        for _i in 0..2u64 {
+            if r < s.len() && s.byte(r) == '/' {
+                if scan_processname_at(s, r + 1) is .Some(r2) {
+                    r = r2
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        .Some(r)
+    } else {
+        .None
+    }
+}
+
+/// Scan decimal digits; return (end, value). NUMBER in flex is [0-9]* but as
+/// a token it only appears where at least one digit is present in practice.
+pub fn scan_uint_at(s: str, pos: u64) -> Option<(u64, u64)> {
+    if pos >= s.len() || !is_digit(s.byte(pos)) { return .None }
+    let r = pos
+    let v: u64 = 0
+    while r < s.len() && is_digit(s.byte(r)) {
+        v = v * 10 + (s.byte(r) - '0').to_u64()
+        r += 1
+    }
+    .Some((r, v))
+}
+
+fn month_num_at(s: str, pos: u64) -> Option<u64> {
+    if pos + 3 > s.len() { return .None }
+    let t = s[pos..pos + 3]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..12u64 {
+        if t == months[i] { return .Some(i + 1) }
+    }
+    .None
+}
+
+fn scan_ndigits(s: str, pos: u64, min: u64, max: u64) -> Option<u64> {
+    let r = pos
+    while r < s.len() && is_digit(s.byte(r)) && r - pos < max {
+        r += 1
+    }
+    if r - pos < min { return .None }
+    .Some(r)
+}
+
+fn scan_hour_at(s: str, pos: u64) -> Option<u64> {
+    // (0|1)[0-9]|2[0-4] — two digits, 00-24
+    if pos + 2 > s.len() { return .None }
+    let d0 = s.byte(pos)
+    let d1 = s.byte(pos + 1)
+    if !is_digit(d0) || !is_digit(d1) { return .None }
+    let v = (d0 - '0').to_u64() * 10 + (d1 - '0').to_u64()
+    if v > 24 { return .None }
+    .Some(pos + 2)
+}
+
+fn scan_minps_at(s: str, pos: u64) -> Option<u64> {
+    // [0-5][0-9]
+    if pos + 2 > s.len() { return .None }
+    let d0 = s.byte(pos)
+    let d1 = s.byte(pos + 1)
+    if d0 < '0' || d0 > '5' || !is_digit(d1) { return .None }
+    .Some(pos + 2)
+}
+
+/// TIMESTAMP_SYSLOG = MONTH +DAYNO +HOUR:MINPS:MINPS ([.,][0-9]+)?
+pub fn scan_ts_syslog_at(s: str, pos: u64) -> Option<u64> {
+    if month_num_at(s, pos) is .None { return .None }
+    let r = pos + 3
+    // one or more spaces
+    let sp = r
+    while sp < s.len() && s.byte(sp) == ' ' { sp += 1 }
+    if sp == r { return .None }
+    // dayno: 1-2 digits
+    if scan_ndigits(s, sp, 1, 2) is .Some(r2) {
+        let sp2 = r2
+        while sp2 < s.len() && s.byte(sp2) == ' ' { sp2 += 1 }
+        if sp2 == r2 { return .None }
+        if scan_hour_at(s, sp2) is .Some(r3) {
+            if r3 < s.len() && s.byte(r3) == ':' {
+                if scan_minps_at(s, r3 + 1) is .Some(r4) {
+                    if r4 < s.len() && s.byte(r4) == ':' {
+                        if scan_minps_at(s, r4 + 1) is .Some(r5) {
+                            // SECONDFRAC: optional [.,][0-9]+ fraction
+                            // (syslog-ng frac_digits, rsyslog high-precision;
+                            // upstream issue #5)
+                            if r5 < s.len() && (s.byte(r5) == '.' || s.byte(r5) == ',') {
+                                let d = r5 + 1
+                                while d < s.len() && is_digit(s.byte(d)) { d += 1 }
+                                if d > r5 + 1 { return .Some(d) }
+                            }
+                            return .Some(r5)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// TIMESTAMP_ISO8601 = YEAR-MONTHNO-DAYNO (T|space) HOUR:?MINPS:?SECONDFRAC TIMEZONE?
+pub fn scan_ts_iso8601_at(s: str, pos: u64) -> Option<u64> {
+    // YEAR: (1|2)[0-9]{3}
+    if pos + 4 > s.len() { return .None }
+    let y0 = s.byte(pos)
+    if y0 != '1' && y0 != '2' { return .None }
+    for i in 1..4u64 {
+        if !is_digit(s.byte(pos + i)) { return .None }
+    }
+    let r = pos + 4
+    if r >= s.len() || s.byte(r) != '-' { return .None }
+    // MONTHNO: 0[0-9]|1[0-2]
+    if scan_ndigits(s, r + 1, 2, 2) is .Some(r2) {
+        let mv = (s.byte(r + 1) - '0').to_u64() * 10 + (s.byte(r + 2) - '0').to_u64()
+        if mv < 1 || mv > 12 { return .None }
+        if r2 >= s.len() || s.byte(r2) != '-' { return .None }
+        // DAYNO [0-9][0-9]? — greedy 2 digits
+        if scan_ndigits(s, r2 + 1, 1, 2) is .Some(r3) {
+            let sep = r3
+            if sep >= s.len() { return .None }
+            let c = s.byte(sep)
+            if c != 'T' && c != ' ' { return .None }
+            // HOUR
+            if scan_hour_at(s, sep + 1) is .Some(r4) {
+                let r5 = r4
+                // optional colon then MINPS
+                if r5 < s.len() && s.byte(r5) == ':' { r5 += 1 }
+                if scan_minps_at(s, r5) is .Some(r6) {
+                    let r7 = r6
+                    if r7 < s.len() && s.byte(r7) == ':' { r7 += 1 }
+                    // SECONDFRAC: [0-5][0-9] ([.,][0-9]+)?
+                    if scan_minps_at(s, r7) is .Some(r8) {
+                        let end = r8
+                        if end < s.len() && (s.byte(end) == '.' || s.byte(end) == ',') {
+                            if scan_ndigits(s, end + 1, 1, 30) is .Some(r9) {
+                                end = r9
+                            }
+                        }
+                        // TIMEZONE: Z | [-+]HOUR(:?MINPS)?
+                        if end < s.len() {
+                            let z = s.byte(end)
+                            if z == 'Z' {
+                                end += 1
+                            } else if z == '+' || z == '-' {
+                                if scan_hour_at(s, end + 1) is .Some(r10) {
+                                    end = r10
+                                    let r11 = end
+                                    if r11 < s.len() && s.byte(r11) == ':' { r11 += 1 }
+                                    if scan_minps_at(s, r11) is .Some(r12) {
+                                        end = r12
+                                    }
+                                }
+                            }
+                        }
+                        return .Some(end)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn rest_after(s: str, end: Option<u64>) -> str {
+    if end is .Some(r) { s[r..] } else { "<none>" }
+}
+
+test "iso8601 scanning" {
+    assert rest_after("2018-06-26 13:22:02.108781500 x", scan_ts_iso8601_at("2018-06-26 13:22:02.108781500 x", 0)) == " x"
+    assert rest_after("2020-05-29T11:28:56.058908+02:00 x", scan_ts_iso8601_at("2020-05-29T11:28:56.058908+02:00 x", 0)) == " x"
+    assert rest_after("2022-02-24T21:00:42.021457+00:00 x", scan_ts_iso8601_at("2022-02-24T21:00:42.021457+00:00 x", 0)) == " x"
+    assert rest_after("2019-10-15 08:08:52 x", scan_ts_iso8601_at("2019-10-15 08:08:52 x", 0)) == " x"
+}
+
+test "syslog ts scanning" {
+    let a = "Nov 22 09:58:58 x"
+    assert rest_after(a, scan_ts_syslog_at(a, 0)) == " x"
+    let b = "May 9 11:11:17 x"
+    assert rest_after(b, scan_ts_syslog_at(b, 0)) == " x"
+    let c = "Jan  1 00:00:00 x"
+    assert rest_after(c, scan_ts_syslog_at(c, 0)) == " x"
+    // fractional seconds (upstream issue #5: syslog-ng frac_digits)
+    let d = "Jun  5 12:34:56.000 x"
+    assert rest_after(d, scan_ts_syslog_at(d, 0)) == " x"
+    let e = "Jun  5 12:34:56,123456 x"
+    assert rest_after(e, scan_ts_syslog_at(e, 0)) == " x"
+    // a bare separator with no digits is not part of the timestamp
+    let f = "Jun  5 12:34:56. x"
+    assert rest_after(f, scan_ts_syslog_at(f, 0)) == ". x"
+}
+
+test "process names may contain dots" {
+    // upstream issue #9: postfix multi-instance names
+    let a = "postfix-longbeach.org/smtpd[2309]: x"
+    assert scan_processname_at(a, 0) is .Some(21)
+    assert scan_syslog_tag_at(a, 0) is .Some(27)
+    // plain dotted name
+    let b = "my.daemon[1]: x"
+    assert scan_processname_at(b, 0) is .Some(9)
+    // undotted names still scan
+    let c = "sshd[1]: x"
+    assert scan_processname_at(c, 0) is .Some(4)
+    // sshguard is still excluded
+    let d = "sshguard[1]: x"
+    assert scan_processname_at(d, 0) is .None
+}
+
+/// TEXT_PRI = WORD "." WORD
+fn scan_text_pri_at(s: str, pos: u64) -> Option<u64> {
+    if scan_word_at(s, pos) is .Some(r) {
+        if r < s.len() && s.byte(r) == '.' {
+            if scan_word_at(s, r + 1) is .Some(r2) {
+                return .Some(r2)
+            }
+        }
+    }
+    .None
+}
+
+fn scan_alnumrun_at(s: str, pos: u64) -> Option<u64> {
+    let r = pos
+    while r < s.len() && (is_alpha(s.byte(r)) || is_digit(s.byte(r))) {
+        r += 1
+    }
+    if r == pos { return .None }
+    .Some(r)
+}
+
+/// FACLEVEL = "<" [a-zA-Z0-9]+ "." [a-zA-Z0-9]+ ">"
+fn scan_faclevel_at(s: str, pos: u64) -> Option<u64> {
+    if pos < s.len() && s.byte(pos) == '<' {
+        if scan_alnumrun_at(s, pos + 1) is .Some(r) {
+            if r < s.len() && s.byte(r) == '.' {
+                if scan_alnumrun_at(s, r + 1) is .Some(r2) {
+                    if r2 < s.len() && s.byte(r2) == '>' {
+                        return .Some(r2 + 1)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// SYSLOG_HOSTNAME = WORD | HOSTADDR — scan a run of word chars and dots
+/// (covers plain words, dotted hostnames, and IP-address hosts).
+fn scan_syslog_hostname_at(s: str, pos: u64) -> Option<u64> {
+    let r = pos
+    while r < s.len() && (is_word_char(s.byte(r)) || s.byte(r) == '.') {
+        r += 1
+    }
+    if r == pos { return .None }
+    .Some(r)
+}
+
+fn scan_spaces(s: str, pos: u64) -> u64 {
+    let r = pos
+    while r < s.len() && s.byte(r) == ' ' { r += 1 }
+    r
+}
+
+/// SYSLOG_PID = "[" digits "]"
+fn scan_pid_at(s: str, pos: u64) -> Option<u64> {
+    if pos < s.len() && s.byte(pos) == '[' {
+        if scan_ndigits(s, pos + 1, 1, 20) is .Some(r) {
+            if r < s.len() && s.byte(r) == ']' {
+                return .Some(r + 1)
+            }
+        }
+    }
+    .None
+}
+
+fn scan_ts_at(s: str, pos: u64) -> Option<u64> {
+    if scan_ts_syslog_at(s, pos) is .Some(r) { return .Some(r) }
+    scan_ts_iso8601_at(s, pos)
+}
+
+/// SYSLOG_HEADER: TS SP+ FACLEVEL? SP* SYSLOG_HOSTNAME SP+
+fn scan_syslog_header_at(s: str, pos: u64) -> Option<u64> {
+    if scan_ts_at(s, pos) is .Some(r) {
+        let r2 = scan_spaces(s, r)
+        if r2 == r { return .None }
+        if scan_faclevel_at(s, r2) is .Some(rf) {
+            let rs = scan_spaces(s, rf)
+            if scan_syslog_hostname_at(s, rs) is .Some(rh) {
+                let r3 = scan_spaces(s, rh)
+                if r3 == rh { return .None }
+                return .Some(r3)
+            }
+            return .None
+        }
+        if scan_syslog_hostname_at(s, r2) is .Some(rh) {
+            let r3 = scan_spaces(s, rh)
+            if r3 == rh { return .None }
+            return .Some(r3)
+        }
+    }
+    .None
+}
+
+/// Strip a SYSLOG_BANNER; return position after banner or .None.
+pub fn strip_syslog_banner(s: str) -> Option<u64> {
+    if scan_syslog_header_at(s, 0) is .Some(r) {
+        if scan_syslog_tag_at(s, r) is .Some(rt) {
+            // variant 1: TAG PID ":"? " "
+            if scan_pid_at(s, rt) is .Some(rp) {
+                let r2 = rp
+                if r2 < s.len() && s.byte(r2) == ':' { r2 += 1 }
+                if r2 < s.len() && s.byte(r2) == ' ' {
+                    return .Some(skip_blanks(s, r2))
+                }
+            }
+            // variant 2: TAG ":"
+            if rt < s.len() && s.byte(rt) == ':' {
+                return .Some(skip_blanks(s, rt + 1))
+            }
+        }
+    }
+    .None
+}
+
+/// BUSYBOX: TS SP (HOSTNAME SP)? (TEXT_PRI SP)? TAG PID ":"
+pub fn strip_busybox_banner(s: str) -> Option<u64> {
+    if scan_ts_at(s, 0) is .Some(r) {
+        if r < s.len() && s.byte(r) == ' ' {
+            let pos = r + 1
+            // try with optional hostname then optional pri
+            // candidates: iterate combinations
+            let starts: Vec<u64> = []
+            starts.push(pos)
+            if scan_syslog_hostname_at(s, pos) is .Some(rh) {
+                if rh < s.len() && s.byte(rh) == ' ' {
+                    starts.push(rh + 1)
+                }
+            }
+            for i in 0..starts.len() {
+                let p = starts[i]
+                let pri_positions: Vec<u64> = []
+                pri_positions.push(p)
+                if scan_text_pri_at(s, p) is .Some(rt) {
+                    if rt < s.len() && s.byte(rt) == ' ' {
+                        pri_positions.push(rt + 1)
+                    }
+                }
+                for j in 0..pri_positions.len() {
+                    let q = pri_positions[j]
+                    if scan_syslog_tag_at(s, q) is .Some(rtag) {
+                        if scan_pid_at(s, rtag) is .Some(rp) {
+                            if rp < s.len() && s.byte(rp) == ':' {
+                                return .Some(skip_blanks(s, rp + 1))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// RFC 5424: ("<"NUM">"NUM" ")? TS_ISO SP (WORD|HOSTNAME) SP PROCESSNAME SP NUMBER " - - "
+pub fn strip_rfc5424_banner(s: str) -> Option<u64> {
+    let pos = 0
+    if pos < s.len() && s.byte(pos) == '<' {
+        if scan_ndigits(s, pos + 1, 1, 6) is .Some(r) {
+            if r < s.len() && s.byte(r) == '>' {
+                if scan_ndigits(s, r + 1, 1, 4) is .Some(r2) {
+                    if r2 < s.len() && s.byte(r2) == ' ' {
+                        pos = r2 + 1
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if scan_ts_iso8601_at(s, pos) is .Some(r) {
+        if r < s.len() && s.byte(r) == ' ' {
+            // hostname: WORD or HOSTNAME — scan as run of non-space
+            let h = r + 1
+            let he = h
+            while he < s.len() && s.byte(he) != ' ' { he += 1 }
+            if he == h { return .None }
+            if he >= s.len() { return .None }
+            let p = he + 1
+            if scan_processname_at(s, p) is .Some(rp) {
+                if rp < s.len() && s.byte(rp) == ' ' {
+                    if scan_ndigits(s, rp + 1, 1, 20) is .Some(rn) {
+                        if s.len() >= rn + 5 && s[rn..rn + 5] == " - - " {
+                            return .Some(rn + 5)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// METALOG: TS_SYSLOG " [" TAG "] "
+pub fn strip_metalog_banner(s: str) -> Option<u64> {
+    if scan_ts_syslog_at(s, 0) is .Some(r) {
+        if r + 1 < s.len() && s.byte(r) == ' ' && s.byte(r + 1) == '[' {
+            if scan_syslog_tag_at(s, r + 2) is .Some(rt) {
+                if rt + 1 < s.len() && s.byte(rt) == ']' && s.byte(rt + 1) == ' ' {
+                    return .Some(rt + 2)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// SOCKLOG: (TS_ISO SP)? TEXT_PRI ": " (TS_SYSLOG SP)? (TAG PID ":")?
+pub fn strip_socklog_banner(s: str) -> Option<u64> {
+    let pos = 0
+    if scan_ts_iso8601_at(s, 0) is .Some(r) {
+        if r < s.len() && s.byte(r) == ' ' {
+            pos = r + 1
+        } else {
+            return .None
+        }
+    }
+    if scan_text_pri_at(s, pos) is .Some(rt) {
+        if rt + 1 < s.len() && s.byte(rt) == ':' && s.byte(rt + 1) == ' ' {
+            let r = rt + 2
+            if scan_ts_syslog_at(s, r) is .Some(rs) {
+                if rs < s.len() && s.byte(rs) == ' ' {
+                    r = rs + 1
+                }
+            }
+            if scan_syslog_tag_at(s, r) is .Some(rtag) {
+                if scan_pid_at(s, rtag) is .Some(rp) {
+                    if rp < s.len() && s.byte(rp) == ':' {
+                        r = rp + 1
+                    }
+                }
+            }
+            return .Some(skip_blanks(s, r))
+        }
+    }
+    .None
+}
+
+fn push_unique(mut v: Vec<u64>, x: u64) {
+    if !v.contains(x) { v.push(x) }
+}
+
+/// Candidate positions where the message part may start, in priority order.
+/// Always includes 0 (no prefix) as the last candidate.
+pub fn prefix_candidates(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if strip_syslog_banner(s) is .Some(r) { push_unique(mut out, r) }
+    if strip_busybox_banner(s) is .Some(r) { push_unique(mut out, r) }
+    if strip_rfc5424_banner(s) is .Some(r) { push_unique(mut out, r) }
+    if strip_metalog_banner(s) is .Some(r) { push_unique(mut out, r) }
+    if strip_socklog_banner(s) is .Some(r) { push_unique(mut out, r) }
+    // syslogent fallbacks: ISO8601 [WORD]
+    if scan_ts_iso8601_at(s, 0) is .Some(r) {
+        let sp = skip_blanks(s, r)
+        if scan_word_at(s, sp) is .Some(rw) {
+            push_unique(mut out, skip_blanks(s, rw))
+        }
+        push_unique(mut out, sp)
+    }
+    // multilogent: AT_TIMESTAMP_TAI64 — @ + 24 hex digits
+    if s.len() > 25 && s.byte(0) == '@' {
+        let r = 1
+        let hexs = "0123456789abcdefABCDEF"
+        while r < s.len() && r < 25 && hexs.contains(s[r..r + 1]) {
+            r += 1
+        }
+        if r == 25 {
+            push_unique(mut out, skip_blanks(s, 25))
+        }
+    }
+    push_unique(mut out, 0)
+    out
+}
+
+test "banner stripping" {
+    let s1 = "Dec 16 21:29:46 host sshd[73122]: banner exchange: x"
+    let c1 = prefix_candidates(s1)
+    assert c1.len() >= 2
+    assert s1[c1[0]..] == "banner exchange: x"
+    let s2 = "Jun 20 02:18:39 vps auth.info sshd[13482]: Invalid user"
+    let c2 = prefix_candidates(s2)
+    assert s2[c2[0]..] == "Invalid user"
+    // RFC 5424
+    let s3 = "<35>1 2020-01-03T11:57:14.257387-05:00 1.2.3.4 sshd 86784 - - error: x"
+    let c3 = prefix_candidates(s3)
+    assert s3[c3[0]..] == "error: x"
+    // sysklogd without PRI
+    let s4 = "2022-02-24T21:00:42.021457+00:00 evse dropbear 6052 - - Bad password"
+    let c4 = prefix_candidates(s4)
+    assert s4[c4[0]..] == "Bad password"
+}
+
+test "iso+word strip for mssql" {
+    let s = "2023-04-21 23:17:02.54 Logon       Login failed for user"
+    let c = prefix_candidates(s)
+    // after ISO ts + WORD "Logon": blanks skipped
+    let found = false
+    for i in 0..c.len() {
+        if s[c[i]..] == "Login failed for user" { found = true }
+    }
+    assert found
+}
+
+test "socklog stripping" {
+    let s = "2015-05-27T04:31:28.10040 auth.info: sshd[30993]:  Invalid user x"
+    let c = prefix_candidates(s)
+    assert s[c[0]..] == "Invalid user x"
+}
+
+/// Scan a host address (IPv4, IPv4-mapped-6, IPv6, or hostname) at `pos`
+/// mirroring the flex scanner's maximal munch. Returns
+/// (end_pos, addr_text, kind) where kind is 4, 6, or 0 for a hostname.
+/// IPv4-mapped-6 yields the dotted quad with kind 4; IPv6 zone ids are
+/// consumed but stripped from the text.
+pub fn scan_addr_at(s: str, pos: u64) -> Option<(u64, str, u64)> {
+    let best_end = pos
+    let best_text = ""
+    let best_kind: u64 = 0
+    let found = false
+    // IPv4
+    if bloodguard.ip.scan_ipv4_at(s, pos) is .Some(e4) {
+        best_end = e4
+        best_text = s[pos..e4].clone()
+        best_kind = 4
+        found = true
+    }
+    // IPv4-mapped IPv6 — longer than plain ipv4 in practice
+    if bloodguard.ip.scan_ipv4mapped6_at(s, pos) is .Some(em) {
+        if !found || em > best_end {
+            // extract dotted quad after last ':'
+            let idx = em
+            loop (i: u64 = em) {
+                if i <= pos { break }
+                if s.byte(i - 1) == ':' {
+                    idx = i
+                    break
+                }
+                continue(i - 1)
+            }
+            best_end = em
+            best_text = s[idx..em].clone()
+            best_kind = 4
+            found = true
+        }
+    }
+    // IPv6
+    if bloodguard.ip.scan_ipv6_at(s, pos) is .Some((e6, ip_end)) {
+        if !found || e6 > best_end {
+            best_end = e6
+            best_text = s[pos..ip_end].clone()
+            best_kind = 6
+            found = true
+        }
+    }
+    // hostname: only wins if strictly longer (ties go to IP forms)
+    if bloodguard.ip.scan_hostname_at(s, pos) is .Some(eh) {
+        if !found || eh > best_end {
+            best_end = eh
+            best_text = s[pos..eh].clone()
+            best_kind = 0
+            found = true
+        }
+    }
+    if found { .Some((best_end, best_text, best_kind)) } else { .None }
+}
+
+test "addr scanning" {
+    let r1 = scan_addr_at("6.6.6.0", 0) ?? (0, "", 0)
+    assert r1.1 == "6.6.6.0" && r1.2 == 4
+    let r2 = scan_addr_at("::ffff:1.2.3.4:55990", 0) ?? (0, "", 0)
+    assert r2.1 == "1.2.3.4" && r2.2 == 4 && r2.0 == 14
+    let r3 = scan_addr_at("2001:db8::a11:beef:7ac0%eth0 x", 0) ?? (0, "", 0)
+    assert r3.1 == "2001:db8::a11:beef:7ac0" && r3.2 == 6
+    let r4 = scan_addr_at("friend.example.com ", 0) ?? (0, "", 0)
+    assert r4.1 == "friend.example.com" && r4.2 == 0
+}

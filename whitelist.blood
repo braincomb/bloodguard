@@ -1,0 +1,161 @@
+// bloodguard whitelist: CIDR/address matching, file loading.
+// Port of SSHGuard's sshguard_whitelist.c semantics.
+
+namespace bloodguard.whitelist
+
+pub struct WlEntry {
+    ip: bloodguard.ip.Ip,
+    bits: u64,
+}
+
+pub struct Whitelist {
+    entries: Vec<WlEntry>,
+    /// hostnames that could not be resolved to static entries; resolved
+    /// at add time by the caller and inserted as plain addresses.
+    hosts: Vec<str>,
+}
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    if bloodguard.scan.scan_uint_at(s, 0) is .Some((e, v)) {
+        if e == s.len() { return v }
+    }
+    fallback
+}
+
+pub fn open() -> Whitelist {
+    Whitelist { entries: [], hosts: [] }
+}
+
+fn push_unique(mut wl: Whitelist, ip: bloodguard.ip.Ip, bits: u64) {
+    for i in 0..wl.entries.len() {
+        let e = wl.entries[i]
+        if e.bits == bits && bloodguard.ip.ip_eq(e.ip, ip) { return }
+    }
+    wl.entries.push(WlEntry { ip, bits })
+}
+
+/// Add one whitelist spec: plain IPv4/IPv6, CIDR block, or hostname.
+/// Hostnames are resolved through `resolve` (v4 preferred, then v6).
+/// Returns false when the spec is unusable.
+pub fn add(mut wl: Whitelist, spec: str, resolve: fn(str) -> Vec<str>) -> bool {
+    // CIDR form
+    if spec.contains("/") {
+        let parts = spec.split("/")
+        if parts.len() != 2 { return false }
+        let base = parts.get_cloned(0) ?? ""
+        let maskstr = parts.get_cloned(1) ?? ""
+        let masklen = parse_u64_or(maskstr, 999)
+        if bloodguard.ip.parse_ip(base) is .Some(ip) {
+            let maxbits = if bloodguard.ip.ip_kind(ip) == bloodguard.ip.KIND_V4 { 32 } else { 128 }
+            if masklen > maxbits { return false }
+            push_unique(mut wl, ip, masklen)
+            return true
+        }
+        return false
+    }
+    // plain IP
+    if bloodguard.ip.parse_ip(spec) is .Some(ip) {
+        let bits = if bloodguard.ip.ip_kind(ip) == bloodguard.ip.KIND_V4 { 32 } else { 128 }
+        push_unique(mut wl, ip, bits)
+        return true
+    }
+    // hostname: resolve to addresses
+    if bloodguard.ip.scan_hostname_at(spec, 0) is .Some(e) {
+        if e == spec.len() {
+            let addrs = resolve(spec.clone())
+            if addrs.len() == 0 {
+                wl.hosts.push(spec.clone())
+                return true
+            }
+            for i in 0..addrs.len() {
+                let a = addrs.get_cloned(i) ?? ""
+                if bloodguard.ip.parse_ip(a) is .Some(ip) {
+                    let bits = if bloodguard.ip.ip_kind(ip) == bloodguard.ip.KIND_V4 { 32 } else { 128 }
+                    push_unique(mut wl, ip, bits)
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// True when the given address text is whitelisted.
+pub fn is_whitelisted(wl: Whitelist, addr: str) -> bool {
+    if bloodguard.ip.parse_ip(addr) is .None { return false }
+    let ip = bloodguard.ip.parse_ip(addr) ?? bloodguard.ip.Ip { bytes: [0; 16], kind: 4 }
+    for i in 0..wl.entries.len() {
+        let e = wl.entries[i]
+        if bloodguard.ip.ip_in_cidr(ip, e.ip, e.bits) { return true }
+    }
+    false
+}
+
+/// Load entries from a whitelist file: skip comments/blank lines,
+/// strip inline comments after whitespace.
+pub fn add_file(mut wl: Whitelist, contents: str, resolve: fn(str) -> Vec<str>) -> u64 {
+    let bad: u64 = 0
+    for line in contents.lines() {
+        if line.len() == 0 { continue }
+        if line.byte(0) == '#' { continue }
+        // strip at first space/tab/# and trim
+        let end = line.len()
+        for i in 0..line.len() {
+            let c = line.byte(i)
+            if c == ' ' || c == '\t' || c == '#' {
+                end = i
+                break
+            }
+        }
+        let specv: view str = line[0..end]
+        if specv.len() == 0 { continue }
+        let spec = ""
+        spec.push(specv)
+        if !bloodguard.whitelist.add(mut wl, spec, resolve) {
+            bad += 1
+        }
+    }
+    bad
+}
+
+// ----- tests -----
+
+fn noresolve(_h: str) -> Vec<str> {
+    []
+}
+
+fn test_resolver(h: str) -> Vec<str> {
+    if h == "example.com" {
+        ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+    } else {
+        []
+    }
+}
+
+test "plain ips and cidr" {
+    let wl = bloodguard.whitelist.open()
+    assert bloodguard.whitelist.add(mut wl, "127.0.0.0/8", noresolve)
+    assert bloodguard.whitelist.add(mut wl, "::1", noresolve)
+    assert bloodguard.whitelist.add(mut wl, "10.0.0.1", noresolve)
+    assert bloodguard.whitelist.is_whitelisted(wl, "127.1.2.3")
+    assert bloodguard.whitelist.is_whitelisted(wl, "::1")
+    assert bloodguard.whitelist.is_whitelisted(wl, "10.0.0.1")
+    assert !bloodguard.whitelist.is_whitelisted(wl, "10.0.0.2")
+    assert !bloodguard.whitelist.is_whitelisted(wl, "8.8.8.8")
+}
+
+test "file loading semantics" {
+    let wl = bloodguard.whitelist.open()
+    let contents = "# comment\n\n127.0.0.0/8\n192.168.0.0/16  # inline comment\nbogus!!line\n"
+    let bad = bloodguard.whitelist.add_file(mut wl, contents, noresolve)
+    assert bad == 1
+    assert bloodguard.whitelist.is_whitelisted(wl, "127.0.0.1")
+    assert bloodguard.whitelist.is_whitelisted(wl, "192.168.55.66")
+}
+
+test "hostname resolution via callback" {
+    let wl = bloodguard.whitelist.open()
+    assert bloodguard.whitelist.add(mut wl, "example.com", test_resolver)
+    assert bloodguard.whitelist.is_whitelisted(wl, "93.184.216.34")
+    assert bloodguard.whitelist.is_whitelisted(wl, "2606:2800:220:1:248:1893:25c8:1946")
+}
