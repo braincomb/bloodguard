@@ -102,10 +102,23 @@ blood lint      # lints
 
 ## Installing from a release (script)
 
-Release artifacts are built with `sh scripts/package.sh`, which produces
-`dist/bloodguard-linux-<arch>.tar.gz` and its `.sha256` checksum (containing
-the binary, sample config, systemd unit, `LICENSE` and `NOTICE`). Attach both
-to a GitHub release, then install with a one-liner:
+Releases are automated. Cutting a release bumps the version, commits
+`chore(release): vX.Y.Z`, tags and pushes:
+
+```sh
+sh scripts/release.sh patch     # or minor / major
+```
+
+Pushing the `v*` tag triggers `.github/workflows/release.yml`, which builds
+and tests bloodguard, packages `bloodguard-linux-<arch>.tar.gz` + `.sha256`
+(binary, sample config, systemd unit, `LICENSE`, `NOTICE`), generates release
+notes from the conventional commits with `git-cliff` (`cliff.toml`), and
+publishes the GitHub release with the artifacts attached. To build the
+artifacts locally: `sh scripts/package.sh`; to attach them by hand:
+`gh release create vX.Y.Z dist/bloodguard-linux-*.tar.gz dist/bloodguard-linux-*.tar.gz.sha256`
+(or drag them onto a release in the GitHub web UI).
+
+Install on a machine with a one-liner:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/braincomb/bloodguard/main/install.sh | sh
@@ -119,10 +132,6 @@ overrides: `BLOODGUARD_REPO` (default `braincomb/bloodguard`),
 `BLOODGUARD_VERSION`, `BLOODGUARD_BASE_URL`, `BLOODGUARD_INSTALL_DIR`,
 `BLOODGUARD_ENABLE_SERVICE=1`, `BLOODGUARD_NO_SYSTEMD=1`,
 `BLOODGUARD_SKIP_VERIFY=1`.
-
-```
-sh scripts/package.sh   # build dist/bloodguard-linux-<arch>.tar.gz (+ .sha256)
-```
 
 ## Usage
 

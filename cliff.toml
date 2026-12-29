@@ -1,0 +1,43 @@
+[changelog]
+header = ""
+footer = ""
+trim = true
+body = """
+{%- set repo_url = "https://github.com/braincomb/bloodguard" -%}
+{%- set group_order = ["🚀 Features", "🛠️ Fixes", "🔥 Performance", "🏗️ Build", "📚 Docs", "📄 Other"] -%}
+{%- for group in group_order -%}
+{%- set group_commits = commits | filter(attribute="group", value=group) -%}
+{% if group_commits | length > 0 -%}
+## {{ group }}
+{% for commit in group_commits %}
+{%- set title = commit.message | split(pat="\n") | first | split(pat=" (#") | first | trim -%}
+- {{ title }}{% for link in commit.links %} ([{{ link.text }}]({{ link.href }})){% endfor %} ([{{ commit.id | truncate(length=7, end="") }}]({{ repo_url }}/commit/{{ commit.id }}))
+{% endfor %}
+{% endif %}
+{%- endfor -%}
+"""
+
+[git]
+conventional_commits = false
+filter_unconventional = false
+split_commits = false
+
+commit_parsers = [
+  { message = "^feat", group = "🚀 Features" },
+  { message = "^fix", group = "🛠️ Fixes" },
+  { message = "^perf", group = "🔥 Performance" },
+  { message = "^(build|ci)", group = "🏗️ Build" },
+  { message = "^docs", group = "📚 Docs" },
+  { message = ".*", group = "📄 Other" },
+]
+
+protect_breaking_commits = false
+filter_commits = false
+link_parsers = [
+  { pattern = "upstream issue #(\\d+)", href = "https://github.com/SSHGuard/sshguard/issues/$1" },
+]
+tag_pattern = "v[0-9]*"
+skip_tags = ""
+ignore_tags = ""
+topo_order = false
+sort_commits = "oldest"
