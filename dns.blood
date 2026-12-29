@@ -3,7 +3,9 @@
 
 namespace bloodguard.dns
 
-extern service CDns {
+// getaddrinfo/freeaddrinfo are thread-safe (POSIX MT-Safe), so the resolver
+// worker may call them from a fork.
+shareable extern service CDns {
     fn getaddrinfo(node: std.ffi.CStr, service: Option<std.ffi.CStr>, hints: Option<std.ffi.MutPtr<u8>>, mut res: u64) -> i32 = "getaddrinfo"
     fn freeaddrinfo(res: std.ffi.MutPtr<u8>) = "freeaddrinfo"
 }

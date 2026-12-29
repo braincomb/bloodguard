@@ -532,6 +532,7 @@ fn pump_child(move child: std.sys.IoChild, move sink: std.sync.Sink<LoopMsg>) ne
     } catch {
         _ => false
     }
+    let _ = sink.try_send(LoopMsg.SourceDone)
     std.sync.Sink.release(move sink)
 }
 
@@ -558,6 +559,7 @@ fn pump_stdin(move sink: std.sync.Sink<LoopMsg>) needs { std.sys.Stdio } {
             }
         }
     }
+    let _ = sink.try_send(LoopMsg.SourceDone)
     std.sync.Sink.release(move sink)
 }
 
@@ -689,11 +691,21 @@ struct FwState {
 
 /// Messages into the main event loop. Log lines come from the source pumps;
 /// signals come from the signalfd watcher task, so a signal wakes the loop
-/// immediately without any periodic polling.
+/// immediately without any periodic polling; DNS results come from the
+/// resolver worker task.
 enum LoopMsg {
     Line(str),
     Signal(i32),
+    DnsOk(str, str, u64),
+    DnsFail(str),
+    SourceDone,
 }
+
+/// Seconds a resolved hostname stays in the resolver cache.
+const DNS_CACHE_TTL: i64 = 600
+
+/// Upper bound on resolver cache entries before it is dropped wholesale.
+const DNS_CACHE_MAX: u64 = 4096
 
 fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { std.sys.IoError, regex.Refused } {
     log(LOG_INFO, "bloodguard starting.", debug)
@@ -786,6 +798,9 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
     let nsources: u64 = if !have_files && !have_lr { 1 } else { (if tailfiles.len() > 0 { 1 } else { 0 }) + (if have_lr && cfg.positional_files.len() == 0 { 1 } else { 0 }) }
 
     let ch = std.sync.Channel.new<LoopMsg>(0)
+    // hostname resolution requests: event loop → resolver worker
+    let reqch = std.sync.Channel.new<str>(0)
+    let reqsink = reqch.sink()
     let empty_pids: Vec<u64> = []
     let childpids = std.sync.Shared.new_mutex(move empty_pids)
     // readiness handshake: every spawned child is registered before the drop
@@ -818,6 +833,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                 } else {
                     let _ = r.try_send(true)
                     std.sync.Sink.release(move r)
+                    let _ = s2.try_send(LoopMsg.SourceDone)
                     std.sync.Sink.release(move s2)
                 }
                 std.sync.Shared.release_mutex(move p2)
@@ -848,6 +864,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                 } else {
                     let _ = r.try_send(true)
                     std.sync.Sink.release(move r)
+                    let _ = s2.try_send(LoopMsg.SourceDone)
                     std.sync.Sink.release(move s2)
                 }
                 std.sync.Shared.release_mutex(move p2)
@@ -874,6 +891,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
                 } else {
                     let _ = r.try_send(true)
                     std.sync.Sink.release(move r)
+                    let _ = s2.try_send(LoopMsg.SourceDone)
                     std.sync.Sink.release(move s2)
                 }
                 std.sync.Shared.release_mutex(move p2)
@@ -909,6 +927,57 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
         }
         std.Vec.push_linear(mut tasks, sigtask)
 
+        // hostname resolution worker: getaddrinfo runs off the event loop so
+        // a slow or blackholed resolver cannot stall log parsing, block
+        // expiry or signal handling. A small TTL cache avoids repeated
+        // lookups; results return as LoopMsg.DnsOk / LoopMsg.DnsFail on the
+        // main channel. The worker holds a sink for its lifetime — producer
+        // EOF is tracked via LoopMsg.SourceDone instead of channel close so
+        // in-flight resolutions can still deliver.
+        let dnstask = fork {
+            let s2 = ch.sink()
+            let cache: std.Map<str, (str, u64, i64)> = std.Map.new<str, (str, u64, i64)>()
+            loop {
+                let name = try {
+                    reqch.recv()?
+                } catch {
+                    _ => break
+                }
+                let now = now_secs()
+                let cached = false
+                let caddr = ""
+                let ckind: u64 = 0
+                if cache.get_cloned_str(name) is .Some(entry) {
+                    let (a, k, e) = entry
+                    if now < e {
+                        cached = true
+                        caddr = a
+                        ckind = k
+                    }
+                }
+                if cached {
+                    let _ = s2.try_send(LoopMsg.DnsOk(name.clone(), caddr, ckind))
+                } else {
+                    let resolved = provide { std.mem.Arena } {
+                        bloodguard.dns.resolve_first(name)
+                    }
+                    if resolved is .Some(r) {
+                        let (addr, kind) = r
+                        if cache.len() >= DNS_CACHE_MAX {
+                            cache.clear()
+                        }
+                        cache.put(name.clone(), (addr.clone(), kind, now + DNS_CACHE_TTL))
+                        let _ = s2.try_send(LoopMsg.DnsOk(name.clone(), addr, kind))
+                    } else {
+                        let _ = s2.try_send(LoopMsg.DnsFail(name.clone()))
+                    }
+                }
+            }
+            std.sync.Sink.release(move s2)
+            0u64
+        }
+        std.Vec.push_linear(mut tasks, dnstask)
+
         // wait for every fork to have spawned its child processes
         let waiters = nsources + 1
         for _i in 0..waiters {
@@ -931,11 +1000,13 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
         log(LOG_INFO, "Now monitoring attacks.", debug)
 
         // event loop
-        event_loop(mut db, pats, mut wl, mut bl, fwst, cfg, ch, fwsink, debug, blocked_total)
+        event_loop(mut db, pats, mut wl, mut bl, fwst, cfg, ch, reqsink, fwsink, debug, blocked_total, nsources)
 
         // close the command channel: the writer flushes on EOF (the
         // original's flushonexit EXIT trap), then kill sources so pumps EOF
         std.sync.Sink.release(move fwsink)
+        // closing the request channel ends the resolver worker
+        std.sync.Sink.release(move reqsink)
         std.sync.Shared.with_mutex(childpids) { mut v =>
             for i in 0..v.len() {
                 let pid = v[i]
@@ -958,6 +1029,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
     }
     std.sync.Shared.release_mutex(move childpids)
     std.sync.Channel.release(move fwch)
+    std.sync.Channel.release(move reqch)
     std.sync.Channel.release(move readych)
     std.sync.Channel.release(move ch)
 
@@ -1185,9 +1257,11 @@ fn event_loop(
     fwst: bloodguard.main.FwState,
     cfg: bloodguard.config.Config,
     ch: std.sync.Channel<LoopMsg>,
+    reqsink: std.sync.Sink<str>,
     fwsink: std.sync.Sink<str>,
     debug: bool,
     move blocked_total: u64,
+    nsources: u64,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, bloodguard.dns.CDns } {
     let logs_read: u64 = 0
     let attacks_total: u64 = 0
@@ -1196,6 +1270,12 @@ fn event_loop(
     // Wall-clock second of the earliest finite block expiry; .None when no
     // block can expire (idle, or only permanently blacklisted entries).
     let exp: Option<i64> = bloodguard.attackdb.next_expiry(db)
+    // Hostname attacks awaiting async resolution: (hostname, attack).
+    let pending: Vec<(str, bloodguard.parse.Attack)> = []
+    // Pumps that have not finished reading their source yet. Producer EOF
+    // no longer closes the channel (the resolver holds a sink), so source
+    // completion is tracked explicitly.
+    let sources_left = nsources
     loop {
         let now = now_secs()
         // Sleep until the next real event: an incoming log line or signal
@@ -1259,15 +1339,77 @@ fn event_loop(
                 if bloodguard.parse.parse_line_with(pats, line, passthrough_resolve) is .Some(att) {
                     attacks_total += 1
                     danger_total += att.danger
+                    if att.kind == 0 {
+                        // hostname attacker: resolve asynchronously. Queue the
+                        // attack and ask the resolver worker once per name.
+                        let name = att.addr.clone()
+                        if !pending_has(pending, name) {
+                            let _ = reqsink.try_send(name.clone())
+                        }
+                        pending.push((name, att))
+                    } else {
+                        let before = db.hell.len()
+                        handle_attack(mut db, wl, fwst, cfg, mut bl, att, fwsink, debug, now2)
+                        if db.hell.len() > before {
+                            // a new block may expire earlier than the current one
+                            exp = bloodguard.attackdb.next_expiry(db)
+                        }
+                        if db.hell.len() > blocked_total {
+                            blocked_total = db.hell.len()
+                        }
+                    }
+                }
+            }
+            if msg is LoopMsg.DnsOk(name, addr, kind) {
+                // replay the queued attacks for this hostname against the
+                // resolved address
+                let rest: Vec<(str, bloodguard.parse.Attack)> = []
+                let matching: Vec<(str, bloodguard.parse.Attack)> = []
+                for p in move pending {
+                    let (n, a) = p
+                    if n == name {
+                        matching.push((n, a))
+                    } else {
+                        rest.push((n, a))
+                    }
+                }
+                pending = rest
+                for m in move matching {
+                    let (n, a) = m
+                    let _ = n
+                    let resolved = bloodguard.parse.with_resolved(a, addr, kind)
                     let before = db.hell.len()
-                    handle_attack(mut db, wl, fwst, cfg, mut bl, att, fwsink, debug, now2)
+                    handle_attack(mut db, wl, fwst, cfg, mut bl, resolved, fwsink, debug, now2)
                     if db.hell.len() > before {
-                        // a new block may expire earlier than the current one
                         exp = bloodguard.attackdb.next_expiry(db)
                     }
                     if db.hell.len() > blocked_total {
                         blocked_total = db.hell.len()
                     }
+                }
+                if sources_left == 0 && pending.len() == 0 {
+                    break
+                }
+            }
+            if msg is LoopMsg.DnsFail(name) {
+                log(LOG_WARNING, "Could not resolve '${name}' to address", debug)
+                let rest: Vec<(str, bloodguard.parse.Attack)> = []
+                for p in move pending {
+                    let (n, a) = p
+                    let _ = a
+                    if n != name {
+                        rest.push((n, a))
+                    }
+                }
+                pending = rest
+                if sources_left == 0 && pending.len() == 0 {
+                    break
+                }
+            }
+            if msg is LoopMsg.SourceDone {
+                sources_left -= 1
+                if sources_left == 0 && pending.len() == 0 {
+                    break
                 }
             }
         }
@@ -1308,18 +1450,9 @@ fn handle_attack(
     fwsink: std.sync.Sink<str>,
     debug: bool,
     now: i64,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, bloodguard.dns.CDns } {
-    // resolve hostnames (kind 0 passthroughs)
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let addr = att.addr.clone()
     let kind = att.kind
-    if kind == 0 {
-        if resolve_runtime(addr) is .Some((rtext, rkind)) {
-            addr = rtext
-            kind = rkind
-        } else {
-            return
-        }
-    }
     // normalize by subnet for aggregation
     let normalized = bloodguard.attackdb.normalize(db, addr)
     // whitelist check
@@ -1353,9 +1486,10 @@ fn handle_attack(
     }
 }
 
-/// Runtime resolution through libc getaddrinfo FFI.
-fn resolve_runtime(name: str) -> Option<(str, u64)> needs { std.Unsafe, bloodguard.dns.CDns } {
-    provide { std.mem.Arena } {
-        bloodguard.dns.resolve_first(name)
+/// True when a hostname already has an attack queued for resolution.
+fn pending_has(pending: Vec<(str, bloodguard.parse.Attack)>, name: str) -> bool {
+    for i in 0..pending.len() {
+        if pending[i].0 == name { return true }
     }
+    false
 }

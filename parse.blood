@@ -420,6 +420,13 @@ fn match_ssh(p: Patterns, s: str) -> Option<(str, u64, u64)> {
     .None
 }
 
+/// Return a copy of the attack with its address replaced by a resolved
+/// (address text, kind) pair — hostname attackers resolve asynchronously
+/// in the main loop.
+pub fn with_resolved(a: Attack, addr: str, kind: u64) -> Attack {
+    Attack { service: a.service, addr: addr.clone(), kind: kind, danger: a.danger }
+}
+
 /// Format an attack the way sshg-parser prints it: "service addr kind danger"
 pub fn format_attack(a: Attack) -> str {
     "${a.service} ${a.addr} ${a.kind} ${a.danger}"
