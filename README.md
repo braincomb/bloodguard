@@ -214,6 +214,10 @@ scoring, blacklist format) but fixes known upstream problems:
   (the original only purges when the next attack is reported), and caps
   the limbo and offender tables (oldest entries evicted first) so a
   flood of distinct addresses cannot exhaust memory.
+* **Fail-closed privilege drop**: if `SSHGUARD_USER` is set but the drop
+  fails (unknown user, `setresuid` refused), bloodguard logs the error,
+  cleans up, and exits non-zero instead of continuing to run as root —
+  the original only logs a warning and keeps running privileged.
 * **Atomic pidfile with stale detection**: the pidfile is created with
   `O_CREAT|O_EXCL` (no check-then-write race between two instances), and a
   stale pidfile left by a dead instance is reclaimed instead of blocking

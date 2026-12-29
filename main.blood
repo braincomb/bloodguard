@@ -879,6 +879,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
     // hostname resolution requests: event loop → resolver worker
     let reqch = std.sync.Channel.new<str>(0)
     let reqsink = reqch.sink()
+    let drop_failed = false
     let empty_pids: Vec<u64> = []
     let childpids = std.sync.Shared.new_mutex(move empty_pids)
     // readiness handshake: every spawned child is registered before the drop
@@ -1066,19 +1067,24 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
             }
         }
 
-        // drop privileges now that everything privileged is spawned
+        // drop privileges now that everything privileged is spawned.
+        // Fail closed: if SSHGUARD_USER was requested but the drop failed,
+        // do not keep running as root (the original only logs and continues).
         if want_drop {
             if drop_root(dropuser) {
                 log(LOG_INFO, "dropped privileges to ${dropuser}", debug)
             } else {
-                log(LOG_WARNING, "could not drop privileges to ${dropuser}", debug)
+                log(LOG_ERR, "could not drop privileges to ${dropuser}; exiting", debug)
+                drop_failed = true
             }
         }
 
-        log(LOG_INFO, "Now monitoring attacks.", debug)
+        if !drop_failed {
+            log(LOG_INFO, "Now monitoring attacks.", debug)
 
-        // event loop
-        event_loop(mut db, pats, mut wl, mut bl, fwst, cfg, ch, reqsink, fwsink, debug, blocked_total, nsources)
+            // event loop
+            event_loop(mut db, pats, mut wl, mut bl, fwst, cfg, ch, reqsink, fwsink, debug, blocked_total, nsources)
+        }
 
         // close the command channel: the writer flushes on EOF (the
         // original's flushonexit EXIT trap), then kill sources so pumps EOF
@@ -1116,6 +1122,9 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
         let _ = try { std.sys.Fs.remove(cfg.pid_file)? } catch { _ => () }
     }
     log(LOG_INFO, "Exiting.", debug)
+    if drop_failed {
+        std.sys.Process.exit(1)
+    }
 }
 
 /// Drop privileges through the FFI layer. Infallible wrapper: false on error.
