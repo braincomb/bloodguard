@@ -80,6 +80,11 @@ pub fn add(mut wl: Whitelist, spec: str, resolve: fn(str) -> Vec<str>) -> bool {
     false
 }
 
+/// Number of concrete whitelist entries (addresses and CIDRs).
+pub fn entry_count(wl: Whitelist) -> u64 {
+    wl.entries.len()
+}
+
 /// True when the given address text is whitelisted.
 pub fn is_whitelisted(wl: Whitelist, addr: str) -> bool {
     if bloodguard.ip.parse_ip(addr) is .None { return false }

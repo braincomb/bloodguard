@@ -146,8 +146,9 @@ like the original.
 * `127.0.0.0/8` and `::1` are always whitelisted
 * hostnames (with at least one dot) in attacker positions are resolved;
   unresolvable attackers are ignored
-* signals `SIGHUP`/`SIGINT`/`SIGTERM` shut down cleanly: source processes are
-  reaped, the firewall is flushed, and the pid file is removed
+* signals `SIGINT`/`SIGTERM` shut down cleanly: source processes are
+  reaped, the firewall is flushed, and the pid file is removed; `SIGHUP`
+  reloads the whitelist in place without restarting (see Improvements below)
 * when `STATS_DIR` is set, `sshguard_parser.prom` is rewritten every minute
   with `sshguard_logs_read_total`, `sshguard_attacks_total`, and
   `sshguard_danger_total`
@@ -181,6 +182,15 @@ scoring, blacklist format) but fixes known upstream problems:
   parses, so syslog-ng `frac_digits(3)` and rsyslog high-precision logs work.
 * **Dots in process names** (upstream issue #9): `postfix-longbeach.org/smtpd`
   style names parse; the original lexer rejects them.
+* **Whitelist reload without restart** (upstream issue #17): `SIGHUP`
+  rebuilds the whitelist from its configured sources — `-w` files and
+  specs, `WHITELIST_FILE`, hostnames re-resolved through `getaddrinfo` —
+  and logs `whitelist reloaded: N entries`. Any currently blocked address
+  the new whitelist covers is released immediately (a `release` goes to the
+  firewall backend and `X: unblocking after N secs` is logged) instead of
+  waiting for its block to expire; permanently blacklisted addresses are
+  left alone because the blacklist file records them durably. `SIGINT` and
+  `SIGTERM` still shut down cleanly; the original exits on `SIGHUP` too.
 * **nftables flush recreates tables** — the original's `fw_flush` deletes and
   re-initializes the tables; bloodguard now does the same (it previously
   only deleted them).
@@ -195,10 +205,9 @@ scoring, blacklist format) but fixes known upstream problems:
   talks to the helper/backend coprocess only in sandboxed/external mode.
 
 Known upstream requests not implemented: JSON structured log input (#33),
-whitelist reload without restart (#17 — `SIGHUP` still terminates, matching
-the original), OpenSMTPD session-id tracking for modern logs (#24, upstream
-PR), the TCP-wrappers refusal signature (#1), and the hosts.allow backend
-(#30, added upstream after 2.4.3).
+OpenSMTPD session-id tracking for modern logs (#24, upstream PR), the
+TCP-wrappers refusal signature (#1), and the hosts.allow backend (#30, added
+upstream after 2.4.3).
 
 ### Attack recognition
 

@@ -694,27 +694,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
     let pats = bloodguard.parse.compile_patterns()?
 
     // whitelist: localhost first (mirroring sshguard), then configured entries
-    let wl = bloodguard.whitelist.open()
-    let _ = bloodguard.whitelist.add(mut wl, "127.0.0.0/8", noresolve_cb)
-    let _ = bloodguard.whitelist.add(mut wl, "::1", noresolve_cb)
-    for i in 0..cfg.whitelist_args.len() {
-        let spec = cfg.whitelist_args.get_cloned(i) ?? ""
-        if spec.len() > 0 && (spec.byte(0) == '/' || spec.byte(0) == '.') {
-            let contents = try { std.sys.Fs.read_text(spec)? } catch { _ => "" }
-            let bad = add_file_runtime(mut wl, contents)
-            if bad > 0 {
-                log(LOG_WARNING, "whitelist file had ${bad} bad lines", debug)
-            }
-        } else {
-            if !add_spec_runtime(mut wl, spec) {
-                log(LOG_WARNING, "whitelist: could not resolve or parse '${spec}'", debug)
-            }
-        }
-    }
-    if cfg.whitelist_file.len() > 0 {
-        let contents = try { std.sys.Fs.read_text(cfg.whitelist_file)? } catch { _ => "" }
-        let _ = add_file_runtime(mut wl, contents)
-    }
+    let wl = build_whitelist(cfg, debug)
 
     // pidfile (written privileged, before any drop)
     if cfg.pid_file.len() > 0 {
@@ -935,7 +915,7 @@ fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sy
         log(LOG_INFO, "Now monitoring attacks.", debug)
 
         // event loop
-        event_loop(mut db, pats, wl, fwst, cfg, ch, fwsink, debug, blocked_total)
+        event_loop(mut db, pats, mut wl, fwst, cfg, ch, fwsink, debug, blocked_total)
 
         // close the command channel: the writer flushes on EOF (the
         // original's flushonexit EXIT trap), then kill sources so pumps EOF
@@ -1009,6 +989,59 @@ fn noresolve_cb(_h: str) -> Vec<str> {
 /// Add a whitelist spec, resolving hostnames through libc. Plain IPs and
 /// CIDRs are added directly; anything else is treated as a hostname and
 /// every resolved address is whitelisted (mirroring sshguard).
+/// Build the whitelist from configuration: localhost first (mirroring
+/// sshguard), then `-w` args (files or specs), then WHITELIST_FILE.
+/// Used at startup and on SIGHUP reload (upstream issue #17).
+fn build_whitelist(cfg: bloodguard.config.Config, debug: bool) -> bloodguard.whitelist.Whitelist needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, bloodguard.dns.CDns } {
+    let wl = bloodguard.whitelist.open()
+    let _ = bloodguard.whitelist.add(mut wl, "127.0.0.0/8", noresolve_cb)
+    let _ = bloodguard.whitelist.add(mut wl, "::1", noresolve_cb)
+    for i in 0..cfg.whitelist_args.len() {
+        let spec = cfg.whitelist_args.get_cloned(i) ?? ""
+        if spec.len() > 0 && (spec.byte(0) == '/' || spec.byte(0) == '.') {
+            let contents = try { std.sys.Fs.read_text(spec)? } catch { _ => "" }
+            let bad = add_file_runtime(mut wl, contents)
+            if bad > 0 {
+                log(LOG_WARNING, "whitelist file had ${bad} bad lines", debug)
+            }
+        } else {
+            if !add_spec_runtime(mut wl, spec) {
+                log(LOG_WARNING, "whitelist: could not resolve or parse '${spec}'", debug)
+            }
+        }
+    }
+    if cfg.whitelist_file.len() > 0 {
+        let contents = try { std.sys.Fs.read_text(cfg.whitelist_file)? } catch { _ => "" }
+        let _ = add_file_runtime(mut wl, contents)
+    }
+    wl
+}
+
+/// After a whitelist reload, release any currently blocked finite-pardon
+/// address the new whitelist covers (so a newly whitelisted host regains
+/// access immediately instead of waiting for the block to expire).
+fn unblock_whitelisted(mut db: bloodguard.attackdb.Db, wl: bloodguard.whitelist.Whitelist, fwsink: std.sync.Sink<str>, debug: bool, now: i64) -> u64 needs { std.sys.Stdio } {
+    // collect candidates first: removal mutates hell
+    let cands: Vec<str> = []
+    for i in 0..db.hell.len() {
+        let a = db.hell[i]
+        if a.pardontime > 0 && bloodguard.whitelist.is_whitelisted(wl, a.addr) {
+            cands.push(a.addr.clone())
+        }
+    }
+    let n: u64 = 0
+    for c in move cands {
+        if bloodguard.attackdb.unblock_addr(mut db, c, now) is .Some(info) {
+            let (blocked_for, kind) = info
+            log(LOG_NOTICE, "${c}: unblocking after ${blocked_for} secs", debug)
+            let bits = bloodguard.attackdb.block_bits(db, kind)
+            send_fw(fwsink, bloodguard.fw.proto_release(c, kind, bits))
+            n += 1
+        }
+    }
+    n
+}
+
 fn add_spec_runtime(mut wl: bloodguard.whitelist.Whitelist, spec: str) -> bool needs { std.Unsafe, bloodguard.dns.CDns } {
     // IP or CIDR specs never need resolution
     let is_cidr = spec.contains("/")
@@ -1066,7 +1099,7 @@ fn format_block_log(evt: bloodguard.attackdb.BlockEvt) -> str {
 fn event_loop(
     mut db: bloodguard.attackdb.Db,
     pats: bloodguard.parse.Patterns,
-    wl: bloodguard.whitelist.Whitelist,
+    mut wl: bloodguard.whitelist.Whitelist,
     fwst: bloodguard.main.FwState,
     cfg: bloodguard.config.Config,
     ch: std.sync.Channel<LoopMsg>,
@@ -1122,8 +1155,20 @@ fn event_loop(
         }
         if got is .Ok(msg) {
             if msg is LoopMsg.Signal(signo) {
-                log(LOG_WARNING, "Got signal ${signo}; exiting.", debug)
-                break
+                if signo == 1 {
+                    // SIGHUP: reload the whitelist in place without losing
+                    // state (upstream issue #17), then release any blocked
+                    // address the new whitelist now covers
+                    wl = build_whitelist(cfg, debug)
+                    log(LOG_INFO, "whitelist reloaded: ${bloodguard.whitelist.entry_count(wl)} entries", debug)
+                    let n = unblock_whitelisted(mut db, wl, fwsink, debug, now2)
+                    if n > 0 {
+                        exp = bloodguard.attackdb.next_expiry(db)
+                    }
+                } else {
+                    log(LOG_WARNING, "Got signal ${signo}; exiting.", debug)
+                    break
+                }
             }
             if msg is LoopMsg.Line(line) {
                 logs_read += 1

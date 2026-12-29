@@ -238,6 +238,25 @@ pub fn unblock_expired(mut db: Db, now: i64) -> Vec<(str, u64, u64, i64)> {
     out
 }
 
+/// Remove the finite-pardon hell entry for `addr` (used when a whitelist
+/// reload covers a currently blocked address). Returns (blocked_for, kind)
+/// when an entry was removed. Permanently blacklisted entries (pardontime 0)
+/// are left alone — the blacklist file records them durably.
+pub fn unblock_addr(mut db: Db, addr: str, now: i64) -> Option<(i64, u64)> {
+    let i: u64 = 0
+    while i < db.hell.len() {
+        let a = db.hell[i]
+        if a.pardontime > 0 && a.addr == addr {
+            let blocked_for = now - a.whenlast
+            let kind = a.kind
+            let _ = db.hell.remove(i) ?? empty_attacker()
+            return .Some((blocked_for, kind))
+        }
+        i += 1
+    }
+    .None
+}
+
 /// Earliest wall-clock second at which a finite-pardon hell entry becomes
 /// releasable. The release condition is `now - whenlast > pardontime`, so an
 /// entry expires at `whenlast + pardontime + 1`. Returns .None when no
@@ -433,4 +452,35 @@ test "next_expiry ignores permanently blacklisted entries" {
         assert false
     }
     assert bloodguard.attackdb.next_expiry(db) is .None
+}
+
+test "unblock_addr releases a finite block and keeps offenders history" {
+    let db = bloodguard.attackdb.open(bloodguard.attackdb.default_config())
+    let r = bloodguard.attackdb.report(mut db, "1.2.3.4", 4, 100, 30, 1000)
+    assert r is .Some(_)
+    assert bloodguard.attackdb.is_blocked(db, "1.2.3.4", 4)
+    let u = bloodguard.attackdb.unblock_addr(mut db, "1.2.3.4", 1005)
+    assert u is .Some((5, 4))
+    assert !bloodguard.attackdb.is_blocked(db, "1.2.3.4", 4)
+    assert db.offenders.len() == 1
+    // second call finds nothing
+    assert bloodguard.attackdb.unblock_addr(mut db, "1.2.3.4", 1006) is .None
+}
+
+test "unblock_addr leaves permanently blacklisted entries alone" {
+    let cfg = bloodguard.attackdb.DbConfig {
+        abuse_threshold: 30,
+        pardon_threshold: 120,
+        stale_threshold: 1800,
+        block_time_multiplier: 2.0,
+        subnet_ipv4: 32,
+        subnet_ipv6: 128,
+        aggregate_subnets: false,
+        blacklist_threshold: 30,
+    }
+    let db = bloodguard.attackdb.open(cfg)
+    let r = bloodguard.attackdb.report(mut db, "9.9.9.9", 4, 100, 30, 500)
+    assert r is .Some(_)
+    assert bloodguard.attackdb.unblock_addr(mut db, "9.9.9.9", 600) is .None
+    assert bloodguard.attackdb.is_blocked(db, "9.9.9.9", 4)
 }

@@ -79,3 +79,18 @@ test "help and version exit immediately" {
         assert out2.contains("bloodguard")
     }
 }
+
+test "SIGHUP reloads whitelist and unblocks newly whitelisted" {
+    provide { std.sys.Host } {
+        if !binary_present() { return }
+        writeconf("/tmp/bgit6.conf", "BACKEND=null\nTHRESHOLD=10\nBLOCK_TIME=60\nDETECTION_TIME=60\n")?
+        let script = "mkdir -p /tmp/bgitwl && rm -f /tmp/bgitwl/log /tmp/bgitwl/wl.txt /tmp/bgitwl/tail.log && echo 10.9.9.9 > /tmp/bgitwl/wl.txt && touch /tmp/bgitwl/tail.log && (SSHGUARD_DEBUG=1 ./main -c /tmp/bgit6.conf -w /tmp/bgitwl/wl.txt /tmp/bgitwl/tail.log 2>/tmp/bgitwl/log & echo $! > /tmp/bgitwl/pid) && sleep 1 && echo 'Mar  4 12:00:01 h sshd[1]: Failed password for root from 203.0.113.50 port 1 ssh2' >> /tmp/bgitwl/tail.log && sleep 1 && echo 203.0.113.50 >> /tmp/bgitwl/wl.txt && kill -HUP $(cat /tmp/bgitwl/pid) && sleep 1 && echo 'Mar  4 12:00:02 h sshd[1]: Failed password for root from 203.0.113.50 port 1 ssh2' >> /tmp/bgitwl/tail.log && sleep 1 && kill -TERM $(cat /tmp/bgitwl/pid) && sleep 1 && cat /tmp/bgitwl/log"
+        let out = sh(script)
+        assert out.contains("Blocking \"203.0.113.50/32\" for 60 secs")
+        assert out.contains("whitelist reloaded: 4 entries")
+        assert out.contains("203.0.113.50: unblocking after")
+        assert out.contains("203.0.113.50: not blocking (on whitelist)")
+        assert out.contains("Got signal 15; exiting.")
+        assert out.contains("Exiting.")
+    }
+}
