@@ -41,8 +41,8 @@ pub fn init_cmds(fw: FwKind, iptables_w: bool) -> Vec<Vec<str>> {
         out.push(iptables_argv(iptables_bin(4), iptables_w, ["-L", "-n"]))
     }
     if fw is .Ipset {
-        out.push(["ipset", "-quiet", "create", "-exist", "sshguard4", "hash:net", "family", "inet"])
-        out.push(["ipset", "-quiet", "create", "-exist", "sshguard6", "hash:net", "family", "inet6"])
+        out.push(["ipset", "-quiet", "create", "-exist", "bloodguard4", "hash:net", "family", "inet"])
+        out.push(["ipset", "-quiet", "create", "-exist", "bloodguard6", "hash:net", "family", "inet6"])
     }
     if fw is .Nft {
         for k in move nft_init_lines() {
@@ -50,10 +50,10 @@ pub fn init_cmds(fw: FwKind, iptables_w: bool) -> Vec<Vec<str>> {
         }
     }
     if fw is .Firewalld {
-        out.push(["firewall-cmd", "--quiet", "--permanent", "--new-ipset=sshguard4", "--type=hash:net", "--option=family=inet"])
-        out.push(["firewall-cmd", "--quiet", "--permanent", "--add-rich-rule=rule family=ipv4 source ipset=sshguard4 drop"])
-        out.push(["firewall-cmd", "--quiet", "--permanent", "--new-ipset=sshguard6", "--type=hash:net", "--option=family=inet6"])
-        out.push(["firewall-cmd", "--quiet", "--permanent", "--add-rich-rule=rule family=ipv6 source ipset=sshguard6 drop"])
+        out.push(["firewall-cmd", "--quiet", "--permanent", "--new-ipset=bloodguard4", "--type=hash:net", "--option=family=inet"])
+        out.push(["firewall-cmd", "--quiet", "--permanent", "--add-rich-rule=rule family=ipv4 source ipset=bloodguard4 drop"])
+        out.push(["firewall-cmd", "--quiet", "--permanent", "--new-ipset=bloodguard6", "--type=hash:net", "--option=family=inet6"])
+        out.push(["firewall-cmd", "--quiet", "--permanent", "--add-rich-rule=rule family=ipv6 source ipset=bloodguard6 drop"])
         out.push(["firewall-cmd", "--quiet", "--reload"])
     }
     out
@@ -73,10 +73,10 @@ fn nft_init_lines() -> Vec<Vec<str>> {
     for fam in 0..2u64 {
         let p = if fam == 0 { "ip" } else { "ip6" }
         let addrtype = if fam == 0 { "ipv4_addr" } else { "ipv6_addr" }
-        out.push(["nft", "add", "table", p.clone(), "sshguard"])
-        out.push(["nft", "add", "chain", p.clone(), "sshguard", "blacklist { type filter hook input priority -10 ; }"])
-        out.push(["nft", "add", "set", p.clone(), "sshguard", "attackers { type ${addrtype}; flags interval; }"])
-        out.push(["nft", "add", "rule", p.clone(), "sshguard", "blacklist", "${p} saddr @attackers drop"])
+        out.push(["nft", "add", "table", p.clone(), "bloodguard"])
+        out.push(["nft", "add", "chain", p.clone(), "bloodguard", "blacklist { type filter hook input priority -10 ; }"])
+        out.push(["nft", "add", "set", p.clone(), "bloodguard", "attackers { type ${addrtype}; flags interval; }"])
+        out.push(["nft", "add", "rule", p.clone(), "bloodguard", "blacklist", "${p} saddr @attackers drop"])
     }
     out
 }
@@ -91,19 +91,19 @@ pub fn block_cmds(fw: FwKind, addr: str, kind: u64, bits: u64, iptables_w: bool)
     if fw is .Iptables {
         let bin = iptables_bin(kind)
         if iptables_w {
-            out.push(["${bin}", "-w", "-I", "sshguard", "-s", cidr.clone(), "-j", "DROP"])
+            out.push(["${bin}", "-w", "-I", "bloodguard", "-s", cidr.clone(), "-j", "DROP"])
         } else {
-            out.push(["${bin}", "-I", "sshguard", "-s", cidr.clone(), "-j", "DROP"])
+            out.push(["${bin}", "-I", "bloodguard", "-s", cidr.clone(), "-j", "DROP"])
         }
     }
     if fw is .Ipset {
-        out.push(["ipset", "-quiet", "add", "-exist", "sshguard${kind}", cidr.clone()])
+        out.push(["ipset", "-quiet", "add", "-exist", "bloodguard${kind}", cidr.clone()])
     }
     if fw is .Nft {
-        out.push(["nft", "add", "element", proto(kind), "sshguard", "attackers", "{ ${cidr} }"])
+        out.push(["nft", "add", "element", proto(kind), "bloodguard", "attackers", "{ ${cidr} }"])
     }
     if fw is .Firewalld {
-        out.push(["firewall-cmd", "--quiet", "--ipset=sshguard${kind}", "--add-entry=${cidr}"])
+        out.push(["firewall-cmd", "--quiet", "--ipset=bloodguard${kind}", "--add-entry=${cidr}"])
     }
     out
 }
@@ -115,19 +115,19 @@ pub fn release_cmds(fw: FwKind, addr: str, kind: u64, bits: u64, iptables_w: boo
     if fw is .Iptables {
         let bin = iptables_bin(kind)
         if iptables_w {
-            out.push(["${bin}", "-w", "-D", "sshguard", "-s", cidr.clone(), "-j", "DROP"])
+            out.push(["${bin}", "-w", "-D", "bloodguard", "-s", cidr.clone(), "-j", "DROP"])
         } else {
-            out.push(["${bin}", "-D", "sshguard", "-s", cidr.clone(), "-j", "DROP"])
+            out.push(["${bin}", "-D", "bloodguard", "-s", cidr.clone(), "-j", "DROP"])
         }
     }
     if fw is .Ipset {
-        out.push(["ipset", "-quiet", "del", "-exist", "sshguard${kind}", cidr.clone()])
+        out.push(["ipset", "-quiet", "del", "-exist", "bloodguard${kind}", cidr.clone()])
     }
     if fw is .Nft {
-        out.push(["nft", "delete", "element", proto(kind), "sshguard", "attackers", "{ ${cidr} }"])
+        out.push(["nft", "delete", "element", proto(kind), "bloodguard", "attackers", "{ ${cidr} }"])
     }
     if fw is .Firewalld {
-        out.push(["firewall-cmd", "--quiet", "--ipset=sshguard${kind}", "--remove-entry=${cidr}"])
+        out.push(["firewall-cmd", "--quiet", "--ipset=bloodguard${kind}", "--remove-entry=${cidr}"])
     }
     out
 }
@@ -136,17 +136,17 @@ pub fn release_cmds(fw: FwKind, addr: str, kind: u64, bits: u64, iptables_w: boo
 pub fn flush_cmds(fw: FwKind, iptables_w: bool) -> Vec<Vec<str>> {
     let out: Vec<Vec<str>> = []
     if fw is .Iptables {
-        out.push(iptables_argv("iptables", iptables_w, ["-F", "sshguard"]))
-        out.push(iptables_argv("ip6tables", iptables_w, ["-F", "sshguard"]))
+        out.push(iptables_argv("iptables", iptables_w, ["-F", "bloodguard"]))
+        out.push(iptables_argv("ip6tables", iptables_w, ["-F", "bloodguard"]))
     }
     if fw is .Ipset {
-        out.push(["ipset", "-quiet", "flush", "sshguard4"])
-        out.push(["ipset", "-quiet", "flush", "sshguard6"])
+        out.push(["ipset", "-quiet", "flush", "bloodguard4"])
+        out.push(["ipset", "-quiet", "flush", "bloodguard6"])
     }
     if fw is .Nft {
         // flush = fin + init (the original's fw_flush): delete and recreate tables
-        out.push(["nft", "delete", "table", "ip", "sshguard"])
-        out.push(["nft", "delete", "table", "ip6", "sshguard"])
+        out.push(["nft", "delete", "table", "ip", "bloodguard"])
+        out.push(["nft", "delete", "table", "ip6", "bloodguard"])
         for line in move nft_init_lines() {
             out.push(line)
         }
@@ -250,7 +250,7 @@ pub fn block_batch_cmds(fw: FwKind, kind: u64, cidrs: Vec<str>, iptables_w: bool
             argv.push("--noflush")
             let body = "*filter\n"
             for j in i..endi {
-                body.push("-I sshguard -s ${cidrs.get_cloned(j) ?? ""} -j DROP\n")
+                body.push("-I bloodguard -s ${cidrs.get_cloned(j) ?? ""} -j DROP\n")
             }
             body.push("COMMIT\n")
             out.push(FwBatch { argv: argv, stdin: body })
@@ -258,7 +258,7 @@ pub fn block_batch_cmds(fw: FwKind, kind: u64, cidrs: Vec<str>, iptables_w: bool
         }
     }
     if fw is .Ipset {
-        let setname = if kind == 6 { "sshguard6" } else { "sshguard4" }
+        let setname = if kind == 6 { "bloodguard6" } else { "bloodguard4" }
         let i: u64 = 0
         while i < cidrs.len() {
             let endi = imin(i + stdin_chunk(), cidrs.len())
@@ -280,7 +280,7 @@ pub fn block_batch_cmds(fw: FwKind, kind: u64, cidrs: Vec<str>, iptables_w: bool
                 if j > i { list.push(", ") }
                 list.push(cidrs.get_cloned(j) ?? "")
             }
-            out.push(FwBatch { argv: ["nft", "add", "element", p.clone(), "sshguard", "attackers", "{ ${list} }"], stdin: "" })
+            out.push(FwBatch { argv: ["nft", "add", "element", p.clone(), "bloodguard", "attackers", "{ ${list} }"], stdin: "" })
             i = endi
         }
     }
@@ -373,16 +373,16 @@ test "backend detection" {
 test "iptables block commands" {
     let cmds = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Iptables, "1.2.3.4", 4, 32, true)
     assert cmds.len() == 1
-    assert cmds[0] == ["iptables", "-w", "-I", "sshguard", "-s", "1.2.3.4/32", "-j", "DROP"]
+    assert cmds[0] == ["iptables", "-w", "-I", "bloodguard", "-s", "1.2.3.4/32", "-j", "DROP"]
     let cmds6 = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Iptables, "2001:db8::1", 6, 128, true)
     assert cmds6[0][0] == "ip6tables"
 }
 
 test "ipset commands" {
     let cmds = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Ipset, "1.2.3.4", 4, 32, true)
-    assert cmds[0] == ["ipset", "-quiet", "add", "-exist", "sshguard4", "1.2.3.4/32"]
+    assert cmds[0] == ["ipset", "-quiet", "add", "-exist", "bloodguard4", "1.2.3.4/32"]
     let rel = bloodguard.fw.release_cmds(bloodguard.fw.FwKind.Ipset, "2001:db8::1", 6, 64, true)
-    assert rel[0] == ["ipset", "-quiet", "del", "-exist", "sshguard6", "2001:db8::1/64"]
+    assert rel[0] == ["ipset", "-quiet", "del", "-exist", "bloodguard6", "2001:db8::1/64"]
 }
 
 test "nft commands" {
@@ -395,7 +395,7 @@ test "nft commands" {
 
 test "firewalld commands" {
     let cmds = bloodguard.fw.block_cmds(bloodguard.fw.FwKind.Firewalld, "1.2.3.4", 4, 32, true)
-    assert cmds[0] == ["firewall-cmd", "--quiet", "--ipset=sshguard4", "--add-entry=1.2.3.4/32"]
+    assert cmds[0] == ["firewall-cmd", "--quiet", "--ipset=bloodguard4", "--add-entry=1.2.3.4/32"]
 }
 
 test "null backend generates no commands" {
@@ -450,19 +450,19 @@ test "iptables block batch uses iptables-restore" {
     let batches = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Iptables, 4, ["1.2.3.4/32", "5.6.7.8/32"], true)
     assert batches.len() == 1
     assert batches[0].argv == ["iptables-restore", "-w", "--noflush"]
-    assert batches[0].stdin == "*filter\n-I sshguard -s 1.2.3.4/32 -j DROP\n-I sshguard -s 5.6.7.8/32 -j DROP\nCOMMIT\n"
+    assert batches[0].stdin == "*filter\n-I bloodguard -s 1.2.3.4/32 -j DROP\n-I bloodguard -s 5.6.7.8/32 -j DROP\nCOMMIT\n"
     let v6 = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Iptables, 6, ["::1/128"], false)
     assert v6[0].argv == ["ip6tables-restore", "--noflush"]
-    assert v6[0].stdin.contains("-I sshguard -s ::1/128 -j DROP")
+    assert v6[0].stdin.contains("-I bloodguard -s ::1/128 -j DROP")
 }
 
 test "ipset block batch uses restore" {
     let batches = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Ipset, 4, ["1.2.3.4/32", "5.6.7.8/32"], true)
     assert batches.len() == 1
     assert batches[0].argv == ["ipset", "-quiet", "-exist", "restore"]
-    assert batches[0].stdin == "add sshguard4 1.2.3.4/32\nadd sshguard4 5.6.7.8/32\n"
+    assert batches[0].stdin == "add bloodguard4 1.2.3.4/32\nadd bloodguard4 5.6.7.8/32\n"
     let v6 = bloodguard.fw.block_batch_cmds(bloodguard.fw.FwKind.Ipset, 6, ["2001:db8::1/128"], true)
-    assert v6[0].stdin == "add sshguard6 2001:db8::1/128\n"
+    assert v6[0].stdin == "add bloodguard6 2001:db8::1/128\n"
 }
 
 test "backends without batch form return no batches" {
@@ -504,7 +504,7 @@ test "batch_plan falls back to per-entry for firewalld" {
     let lines: Vec<str> = ["block 1.2.3.4 4 32\n", "block 5.6.7.8 4 32\n"]
     let plan = bloodguard.fw.batch_plan(lines, bloodguard.fw.FwKind.Firewalld, true)
     assert plan.cmds.len() == 2
-    assert plan.cmds[0].argv == ["firewall-cmd", "--quiet", "--ipset=sshguard4", "--add-entry=1.2.3.4/32"]
+    assert plan.cmds[0].argv == ["firewall-cmd", "--quiet", "--ipset=bloodguard4", "--add-entry=1.2.3.4/32"]
     assert plan.cmds[0].stdin == ""
 }
 
@@ -512,5 +512,5 @@ test "batch_plan single block emits one command" {
     let lines: Vec<str> = ["block 203.0.113.7 4 32\n"]
     let plan = bloodguard.fw.batch_plan(lines, bloodguard.fw.FwKind.Iptables, true)
     assert plan.cmds.len() == 1
-    assert plan.cmds[0].stdin == "*filter\n-I sshguard -s 203.0.113.7/32 -j DROP\nCOMMIT\n"
+    assert plan.cmds[0].stdin == "*filter\n-I bloodguard -s 203.0.113.7/32 -j DROP\nCOMMIT\n"
 }

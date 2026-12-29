@@ -164,9 +164,9 @@ dropping, see below).
 Set with `BACKEND` in the config. Linux backends from the original are
 supported:
 
-* `iptables` / `ip6tables` — inserts jumps into the `sshguard` chain
-* `ipset` — `sshguard4`/`sshguard6` hash:net sets
-* `nft` (nftables) — `inet sshguard` table with a concatenated set
+* `iptables` / `ip6tables` — inserts jumps into the `bloodguard` chain
+* `ipset` — `bloodguard4`/`bloodguard6` hash:net sets
+* `nft` (nftables) — `bloodguard` table (chain `blacklist`, set `attackers`)
 * `firewalld` — permanent ipsets plus rich rules
 * `null` — logs only; useful for testing
 
@@ -177,9 +177,11 @@ backends above the writer acts as the backend: it initializes the firewall
 at startup (the original's `fw_init`), translates each line into the
 equivalent iptables/ipset/nft/firewall-cmd invocation, and flushes all
 blocks when the daemon exits — even on crash-adjacent shutdown paths —
-matching the original's `flushonexit` EXIT trap. Setting up the `sshguard`
-chain and jump rule itself remains the service manager's job, exactly like
-the original's systemd unit.
+matching the original's `flushonexit` EXIT trap. The builtin backends name
+their firewall objects after bloodguard (`bloodguard` chain/table/ipset
+prefix); external `sshg-fw-*` scripts keep whatever names they use. Setting
+up the `bloodguard` chain and jump rule itself remains the service
+manager's job, exactly like the original's systemd unit.
 
 Any other executable path is treated as an **external backend**: it is
 spawned as a persistent coprocess and receives the protocol lines verbatim

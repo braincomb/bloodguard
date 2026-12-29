@@ -46,7 +46,7 @@ const LOG_DEBUG: u64 = 7
 
 fn log(level: u64, msg: str, debug_enabled: bool) needs { std.sys.Stdio } {
     if level == LOG_DEBUG && !debug_enabled { return }
-    std.sys.Stdio.eprintln("sshguard: ${msg}")
+    std.sys.Stdio.eprintln("bloodguard: ${msg}")
 }
 
 // ----- dns resolution via getent -----
