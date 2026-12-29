@@ -659,7 +659,7 @@ fn usage() -> str {
 
 // ----- main -----
 
-pub fn main() fails { std.sys.IoError, regex.Refused } {
+pub fn main() fails { regex.Refused } {
     provide { std.Unsafe } {
         provide { bloodguard.dns.CDns } {
             provide { std.sys.ProcSys } {
@@ -699,7 +699,7 @@ fn wall_secs() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1000000000
 }
 
-fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { std.sys.IoError, regex.Refused } {
+fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { regex.Refused } {
     // gather args (std.os.args excludes the program name)
     let args = std.os.args()
     // bloodguard extension: -c CONFIG path (extracted before sshguard flags)
@@ -782,7 +782,7 @@ const DNS_CACHE_MAX: u64 = 4096
 /// without bound.
 const LOG_QUEUE_CAP: u64 = 65536
 
-fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { std.sys.IoError, regex.Refused } {
+fn serve(cfg: bloodguard.config.Config, debug: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.Unsafe, bloodguard.dns.CDns, std.os.EpollSys, bloodguard.sandbox.CPasswd } fails { regex.Refused } {
     log(LOG_INFO, "bloodguard starting.", debug)
 
     // compile parser patterns
