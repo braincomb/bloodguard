@@ -40,6 +40,12 @@ pub fn select_sources(cfg: bloodguard.config.Config) -> Vec<LogSource> {
     out
 }
 
+/// Maximum buffered partial line before the splitter emits it as a line
+/// without a newline. Bounds memory when a stream never emits newlines
+/// (the original's fgets splits at 1023 bytes); 64 KiB keeps long JSON or
+/// URL-bearing lines intact in practice.
+const MAX_LINE_LEN: u64 = 65536
+
 /// Incremental line splitter: feed chunks, extract complete lines.
 /// Lines are terminated by \n; a trailing partial line is held back.
 pub struct LineSplit {
@@ -57,7 +63,20 @@ pub fn feed(mut ls: LineSplit, chunk: str) -> Vec<str> {
     let out: Vec<str> = []
     loop {
         let idx = try { ls.buf.find("\n")? } catch { NotFound { .. } => 99999999 }
-        if idx == 99999999 { break }
+        if idx == 99999999 {
+            // no newline yet: emit an overlong partial line as-is so a
+            // newline-less stream cannot grow memory without bound
+            if ls.buf.len() > MAX_LINE_LEN {
+                let line = ""
+                line.push(ls.buf[0..MAX_LINE_LEN])
+                out.push(line)
+                let rest = ""
+                rest.push(ls.buf[MAX_LINE_LEN..])
+                ls.buf = rest
+                continue
+            }
+            break
+        }
         let line = ""
         line.push(ls.buf[0..idx + 1])
         out.push(line)
@@ -128,6 +147,31 @@ test "line splitting flush partial" {
     let _ = bloodguard.logsrc.feed(mut ls, "partial")
     if bloodguard.logsrc.flush(mut ls) is .Some(t) {
         assert t == "partial"
+    } else {
+        assert false
+    }
+}
+
+test "overlong newline-less input is split at the cap" {
+    let ls = bloodguard.logsrc.line_splitter()
+    let big = ""
+    for _i in 0..200u64 {
+        big.push("0123456789abcdef")  // 16 * 200 = 3200
+    }
+    // 200 copies -> 3200 bytes: under cap, held back entirely
+    let l1 = bloodguard.logsrc.feed(mut ls, big)
+    assert l1.len() == 0
+    // feed until exceeding 65536 without newline
+    for _i in 0..21u64 {
+        let l2 = bloodguard.logsrc.feed(mut ls, big)
+        let _ = l2
+    }
+    // 3200 * 22 = 70400 -> one 65536 chunk emitted, 4864 held
+    let l3 = bloodguard.logsrc.feed(mut ls, "")
+    assert l3.len() == 0
+    let rest = bloodguard.logsrc.flush(mut ls)
+    if rest is .Some(r) {
+        assert r.len() == 4864
     } else {
         assert false
     }
